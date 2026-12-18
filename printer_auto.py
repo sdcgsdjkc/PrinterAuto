@@ -1,0 +1,654 @@
+"""PrinterAuto (Владислав Артемьев): when an inkjet is plugged in via USB — install the driver if missing, print a nozzle check,
+then (on the technician's verdict) clean / flush and finally reset the waste ink counter (Epson)."""
+import ctypes
+import json
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+import traceback
+from pathlib import Path
+from tkinter import filedialog, ttk, scrolledtext
+
+import drivers
+import errors
+import usbio
+import vendors
+
+HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+AUTHOR = "Разработчик: Владислав Артемьев"
+CONFIG = json.loads((HERE / "config.json").read_text(encoding="utf-8"))
+LOG_FILE = HERE / "printer_auto.log"
+PAD_NAMES = ("Памперс основной", "Памперс платена (поля)", "Памперс 3")
+INFO_NAMES = {
+    "ROM Version": "Прошивка",
+    "1st TI received time": "Первое включение",
+    "Manual cleaning counter": "Прочисток вручную",
+    "Timer cleaning counter": "Прочисток по таймеру",
+    "Power ink flushing counter": "Прокачек",
+    "Print pass counter": "Проходов головы",
+    "Print page counter": "Напечатано страниц",
+    "CD-R print counter": "Печать на CD/DVD",
+    "Printer fatal error code": "Код фатальной ошибки",
+}
+BANNER = {"ok": "#2e7d32", "busy": "#1565c0", "error": "#c62828", "warn": "#ef6c00"}  # status dot colours
+OPEN = {}  # interface path -> open Session
+RENUMBERING = set()  # interface paths being moved to a new USB port; their unplug/replug is not a new printer
+
+
+_log_lock = threading.Lock()
+
+
+def file_log(msg):
+    try:
+        with _log_lock, open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass  # a log that can't be written must not break printer work
+
+
+def _number(s):
+    try:
+        return float((s or "").replace(",", ".").strip(" %"))
+    except ValueError:
+        return None
+
+
+BG = "#fafafa"  # sv-ttk light background; frames/labels/windows get it too, else grey patches show
+
+
+def apply_theme(root):
+    """Windows 11 look (sv-ttk)."""
+    try:
+        import sv_ttk
+        sv_ttk.set_theme("light")
+    except Exception:
+        return
+    s = ttk.Style(root)
+    s.configure("TFrame", background=BG)
+    s.configure("TLabel", background=BG)
+    root.configure(bg=BG)
+
+
+def set_icon(win):
+    try:
+        win.iconbitmap(str(HERE / "printerauto.ico"))
+    except tk.TclError:
+        pass
+
+
+class Session(ttk.Frame):
+    """Panel of one connected printer inside the main window."""
+
+    def __init__(self, parent, printer: vendors.Printer):
+        super().__init__(parent)
+        self.p = printer
+        OPEN[printer.path] = self
+        self.bind("<Destroy>", self.on_destroy)
+        self.cleanings = 0
+        self.busy = False
+        self.q = queue.Queue()
+
+        ttk.Label(self, text=printer.title(), font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=12, pady=(10, 0))
+        self.facts = ttk.Label(self, text=f"Серийный номер: {printer.serial or '—'}")
+        self.facts.pack(anchor="w", padx=12)
+        line = ttk.Frame(self)
+        line.pack(anchor="w", padx=12, pady=4)
+        self.dot = ttk.Label(line, text="●", font=("Segoe UI", 11), foreground=BANNER["busy"])
+        self.dot.pack(side="left")
+        self.state_lbl = ttk.Label(line, text="", font=("Segoe UI", 11))
+        self.state_lbl.pack(side="left", padx=(4, 0))
+        self.idle_text = "Готов к работе"
+        self.printing = False
+        ttk.Label(self, text=AUTHOR, foreground="#888").pack(side="bottom", anchor="e", padx=12, pady=(0, 6))
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        side = ttk.Frame(body, width=230)
+        side.pack(side="left", fill="y", padx=(0, 10))
+        self.log = scrolledtext.ScrolledText(body, height=16, font=("Consolas", 10), state="disabled", wrap="word")
+        self.log.pack(side="left", fill="both", expand=True)
+        self.details = []  # everything, incl. AdjProg step-by-step — shown only in the «Логи» window
+        self.details_box = None
+
+        # PrintHelp-style action column
+        self.buttons = []
+
+        def button(text, fn, *a):
+            b = ttk.Button(side, text=text, command=lambda: self.run(fn, *a))
+            b.pack(fill="x", pady=2)
+            self.buttons.append(b)
+
+        def section(text):
+            ttk.Label(side, text=text, foreground="#666").pack(anchor="w", pady=(10, 0))
+
+        section("Тесты")
+        button("Печать теста дюз", self.do_nozzle)
+        button("Протяжка листа", self.do_feed)
+        section("Обслуживание")
+        levels = printer.clean_levels[:printer.flush_level] if printer.flush_level else printer.clean_levels
+        self.level = ttk.Combobox(side, values=levels, state="readonly")
+        self.level.current(0)
+        self.level.pack(fill="x", pady=2)
+        b = ttk.Button(side, text="Прочистка", command=lambda: self.run(self.do_clean, self.level.current()))
+        b.pack(fill="x", pady=2)
+        self.buttons.append(b)
+        if printer.flush_level is not None:
+            button("Прокачка", self.do_clean, printer.flush_level)
+        if printer.has_pampers:
+            section("Памперс")
+            button("Заполненность памперса", self.do_pampers)
+            button("Сбросить памперс", self.do_reset)
+        section("Принтер")
+        button("Статус", self.do_status)
+        if printer.has_pampers:
+            button("Отчёт", self.do_report)
+        ttk.Button(side, text="Логи", command=self.show_details).pack(side="bottom", fill="x", pady=2)
+
+        self.after(100, self.pump)
+        self.after(5000, self.watch_jobs)
+        self.run(self.start_flow)
+
+    # ---- plumbing
+    def on_destroy(self, e):
+        if e.widget is not self:
+            return
+        OPEN.pop(self.p.path, None)
+
+    def ask_main(self, fn):
+        """Run fn (a dialog) on the Tk thread and wait for its result from a worker thread."""
+        done, box = threading.Event(), {}
+
+        def call():
+            try:
+                box["v"] = fn()
+            finally:
+                done.set()
+        self.q.put(("call", call))  # Tk may only be touched from its own thread — pump() runs it there
+        done.wait()
+        return box.get("v")
+
+    def adj(self, fn, *a, **kw):
+        """Call an AdjProg flow; if there is no AdjProg for this model, let the technician pick one (it is then
+        stored inside PrinterAuto) and retry."""
+        import adjprog
+        try:
+            return fn(*a, **kw)
+        except adjprog.NoAdjProg as e:
+            self.say(f"{e} — выберите файл AdjProg (.exe или архив), он сохранится в программе")
+            path = self.ask_main(lambda: filedialog.askopenfilename(
+                parent=self, title=f"Adjustment program для {self.p.model}",
+                filetypes=[("AdjProg", "*.exe *.zip *.rar *.7z"), ("Все файлы", "*.*")]))
+            if not path:
+                raise RuntimeError("AdjProg не выбран")
+            adjprog.import_adjprog(path, self.p.model, self.detail)
+            self.say(f"AdjProg для {self.p.model} сохранён в программе")
+            return fn(*a, **kw)
+
+    def say(self, msg):
+        """Main window: short, for the technician."""
+        self.detail(msg)
+        self.q.put(("log", time.strftime("%H:%M:%S  ") + msg))
+
+    def block(self, lines):
+        """Main window: a formatted block (report) without timestamps."""
+        for line in lines:
+            self.detail(line)
+        self.q.put(("log", "\n".join(lines)))
+
+    def detail(self, msg):
+        """Only the «Логи» window + log file: AdjProg steps, ports, downloads."""
+        file_log(f"[{self.p.title()} {self.p.serial}] {msg}")
+        self.q.put(("detail", time.strftime("%H:%M:%S  ") + msg))
+
+    def show_details(self):
+        if self.details_box and self.details_box.winfo_exists():
+            self.details_box.winfo_toplevel().lift()
+            return
+        win = tk.Toplevel(self)
+        win.title(f"Логи — {self.p.title()}")
+        set_icon(win)
+        win.geometry("900x500")
+        self.details_box = scrolledtext.ScrolledText(win, font=("Consolas", 9), wrap="word")
+        self.details_box.pack(fill="both", expand=True)
+        self.details_box.insert("end", "\n".join(self.details) + "\n")
+        self.details_box.see("end")
+        self.details_box.configure(state="disabled")
+
+    def set_state(self, msg, kind="busy"):
+        """kind: ok (green, idle), busy (blue), warn (orange), error (red)."""
+        if kind in ("ok", "error", "warn"):
+            self.idle_text, self.idle_kind = msg, kind
+        self.q.put(("state", (msg, kind)))
+
+    def watch_jobs(self):
+        """Show «Идёт печать» while the Windows queue of this printer has jobs (checked every 2 s)."""
+        if not self.winfo_exists():
+            return
+        if not self.busy and self.p.port:
+            def check():
+                try:
+                    import win32print
+                    jobs = []
+                    for name, _ in drivers.queues_on(self.p.port):
+                        h = win32print.OpenPrinter(name)
+                        try:
+                            jobs += win32print.EnumJobs(h, 0, 10, 1)
+                        finally:
+                            win32print.ClosePrinter(h)
+                    if jobs:
+                        self.printing = True
+                        self.q.put(("state", (f"Идёт печать: {jobs[0]['pDocument']}"
+                                              + (f"  (+{len(jobs) - 1} в очереди)" if len(jobs) > 1 else ""), "busy")))
+                    elif self.printing:
+                        self.printing = False
+                        self.q.put(("state", (self.idle_text, getattr(self, "idle_kind", "ok"))))
+                except Exception as e:
+                    self.detail(f"очередь печати: {e}")
+            threading.Thread(target=check, daemon=True).start()
+        self.after(2000, self.watch_jobs)
+
+    def pump(self):
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                kind, msg = self.q.get_nowait()
+                if kind == "call":
+                    msg()
+                elif kind == "level":
+                    self.level.current(msg)
+                elif kind == "log":
+                    self.log.configure(state="normal")
+                    self.log.insert("end", msg + "\n")
+                    self.log.see("end")
+                    self.log.configure(state="disabled")
+                elif kind == "detail":
+                    self.details.append(msg)
+                    box = self.details_box
+                    if box and box.winfo_exists():
+                        box.configure(state="normal")
+                        box.insert("end", msg + "\n")
+                        box.see("end")
+                        box.configure(state="disabled")
+                elif kind == "state":
+                    text, k = msg
+                    self.dot.configure(foreground=BANNER.get(k, BANNER["busy"]))
+                    self.state_lbl.configure(text=text, foreground=BANNER["error"] if k == "error" else "")
+                elif kind == "facts":
+                    self.facts.configure(text=msg)
+                elif kind == "buttons":
+                    for b in self.buttons:
+                        b.state(["!disabled"] if msg else ["disabled"])
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(150, self.pump)
+
+    def run(self, fn, *a):
+        if self.busy:
+            return
+        self.busy = True
+        self.q.put(("buttons", False))
+
+        def wrap():
+            try:
+                fn(*a)
+            except Exception as e:
+                self.say(f"ОШИБКА: {str(e).strip()}")
+                self.set_state(f"⚠ {str(e).strip()[:90]}", "error")
+                self.detail(traceback.format_exc())
+            finally:
+                self.busy = False
+                self.q.put(("buttons", True))
+        threading.Thread(target=wrap, daemon=True).start()
+
+    # ---- steps
+    def start_flow(self):
+        self.say(f"Подключён {self.p.title()}")
+        self.detail(f"{self.p.brand}, VID/PID {self.p.info['vid']}/{self.p.info['pid']}, {self.p.path}")
+        port = drivers.port_of(self.p.path)
+        if self.p.brand == "Epson" and drivers.port_number(port) > CONFIG.get("epson_max_port", 20):
+            self.say(f"Порт {port} слишком большой для Adjustment program — переназначаю (около минуты)…")
+            self.set_state("Меняю USB-порт…")
+            RENUMBERING.add(self.p.path)
+            try:
+                port = drivers.renumber_port(self.p.path, self.detail)
+                self.say(f"Принтер теперь на порту {port}")
+            except Exception as e:
+                self.say(f"Порт сменить не удалось: {e}")
+                port = drivers.port_of(self.p.path)
+            finally:
+                RENUMBERING.discard(self.p.path)
+        self.p.port = port
+        self.set_state("Проверяю драйвер…")
+        if port:
+            need, q = drivers.needs_driver(port)
+            if need:
+                self.say("Нет драйвера производителя — ищу и ставлю…")
+                self.detail(f"порт {port}, очереди: {q or 'нет'}")
+                try:
+                    self.say(drivers.install_driver(self.p.info.get("MFG", ""), self.p.model, port, self.detail))
+                except Exception as e:
+                    self.say(f"Драйвер не установлен: {e}")
+            else:
+                self.detail(f"порт {port}, очереди: {q}")
+                self.q.put(("facts", f"Серийный номер: {self.p.serial or '—'}    Порт: {port}    Драйвер: {q[0][1]}"))
+                if self.p.brand == "Epson" and all("class driver" in d.lower() for _, d in q):
+                    self.say("⚠ Стоит общий драйвер Microsoft — Adjustment program с ним не работает, "
+                             "поставьте родной драйвер Epson")
+        self.set_state("Готов к работе", "ok")
+        self.do_status(quiet=True)
+
+    def _pads(self):
+        import adjprog
+        return self.adj(adjprog.read_pampers, self.p.model, self.detail, port=self.p.port)
+
+    @staticmethod
+    def _pad_text(pads):
+        return ", ".join(f"{name.lower()} {pct + ' %' if pct else f'{points} точек'}"
+                         for name, (points, pct) in zip(PAD_NAMES, pads))
+
+    def do_pampers(self):
+        self.set_state("Читаю памперс…")
+        pads = self._pads()
+        self.say("Памперс: " + self._pad_text(pads))
+        pcts = [x for x in (_number(pct) for _, pct in pads) if x is not None]
+        self.set_state(f"Памперс заполнен на {max(pcts):g} %" if pcts else "Памперс прочитан",
+                       "warn" if pcts and max(pcts) >= 90 else "ok")
+
+    def do_report(self):
+        import adjprog
+        self.set_state("Готовлю отчёт…")
+        pads = self._pads()
+        info = self.adj(adjprog.read_info, self.p.model, self.detail, port=self.p.port)
+        w = 27
+        lines = ["", f"══ Отчёт: {self.p.title()}   SN {self.p.serial or '—'} ══"]
+        for name, (points, pct) in zip(PAD_NAMES, pads):
+            lines.append(f"  {name:<{w}} {pct + ' %' if pct else '—'}  ({points} точек)")
+        fatal = None
+        for key, value in info:
+            if key == "Printer fatal error code":
+                fatal = value
+            else:
+                lines.append(f"  {INFO_NAMES.get(key, key):<{w}} {value}")
+        if fatal is not None:
+            exe, _ = adjprog.find_exe(self.p.model)
+            decoded = errors.describe_fatal(fatal, errors.load_table(Path(exe).parent) if exe else {})
+            lines.append(f"  {'Последняя фатальная ошибка':<{w}} {decoded[0]}")
+            if len(decoded) > 1:
+                lines.append(f"  {'':<{w}} возможные причины:")
+                lines.extend(f"  {'':<{w}}  – {d.strip().lstrip('•').strip()}" for d in decoded[1:])
+        lines.append("")
+        self.block(lines)
+        self.set_state("Отчёт готов", "ok")
+
+    def do_status(self, quiet=False):
+        """Ask the printer what it is doing (button «Статус»; quietly once on connect)."""
+        import adjprog
+        if adjprog.adjprog_running():
+            if not quiet:
+                self.say("Статус: принтер сейчас занят Adjustment program — спросите чуть позже")
+            return
+        if not quiet:
+            self.set_state("Спрашиваю статус…")
+        try:
+            problems = self.p.status()
+        except Exception as e:
+            problems = []
+            self.detail(f"статус: {e}")
+        bad = [t for s, t in problems if s.lower() in ("error", "warning")]
+        only_warn = bad and not any(s.lower() == "error" for s, _ in problems)
+        state = next((t.split(":", 1)[1].strip() for s, t in problems if t.startswith("состояние:")), None)
+        for s, t in problems:
+            (self.say if bad or not quiet else self.detail)(f"Статус: {t}")
+        if bad:
+            self.set_state("⚠ Принтер сообщает: " + "; ".join(bad), "warn" if only_warn else "error")
+        elif quiet:
+            return
+        elif state:
+            self.set_state(f"Принтер: {state}", "ok" if state == "готов" else "busy")
+        else:
+            sp = drivers.spooler_status(self.p.port) if self.p.port else None
+            if sp:
+                text, problem = sp
+                self.say(f"Статус (по данным Windows): {text}")
+                self.set_state(f"Принтер: {text}", "error" if problem else "ok" if text == "готов" else "busy")
+            else:
+                self.say("Статус: принтер не ответил (занят печатью / прочисткой или не поддерживает запрос)")
+                self.set_state("Статус не читается — принтер, вероятно, занят", "warn")
+
+    def do_nozzle(self):
+        self.set_state("Печатаю тест дюз…")
+        self.p.nozzle_check()
+        self.say("Тест дюз отправлен на печать")
+        self.set_state("Тест дюз напечатан", "ok")
+
+    def do_feed(self):
+        q = drivers.queues_on(self.p.port) if self.p.port else []
+        if not q:
+            raise RuntimeError("нет очереди печати для этого принтера — протяжка идёт через драйвер")
+        self.set_state("Протяжка листа…")
+        self.p.feed_sheet(q[0][0])
+        self.say(f"Протяжка листа отправлена ({q[0][0]})")
+        self.set_state("Лист протянут", "ok")
+
+    def do_clean(self, level):
+        name = self.p.clean_levels[level]
+        self.say(f"Запускаю: {name}")
+        self.set_state(f"{name}…")
+        import adjprog
+        wait = CONFIG.get("cleaning_wait_seconds", {}).get(self.p.brand, 90)
+        try:
+            res = self.adj(self.p.clean, level, self.detail)
+            self.detail(str(res))
+            if level > 0 and self.p.brand == "Epson":
+                wait = 10  # AdjProg already waited for the cleaning to finish
+        except adjprog.ProbablyRunning as e:
+            self.say(f"Статус принтера не читается — {name.lower()}, вероятно, идёт")
+            wait = e.minutes * 60 + 15
+        self.cleanings += 1
+        self.set_state(f"Идёт: {name.lower()}…")
+        time.sleep(wait)
+        if level != self.p.flush_level:  # suggest the next stronger cleaning for the next round
+            self.q.put(("level", min(level + 1, len(self.level["values"]) - 1)))
+        self.say(f"{name}: готово")
+        self.set_state(f"{name}: готово — напечатайте тест дюз", "ok")
+
+    def do_reset(self):
+        import adjprog
+        self.set_state("Сбрасываю памперс…")
+        before = self.adj(adjprog.reset_pampers, self.p.model, self.detail, port=self.p.port)
+        self.say(f"Памперс сброшен (было: {self._pad_text(before)}). Выключите и включите принтер.")
+        self.set_state("✔ Памперс сброшен — выключите и включите принтер", "ok")
+
+
+class App:
+    """One main window: printer picker + «Обновить список принтеров» on top, the selected printer's panel below."""
+
+    def __init__(self):
+        self.root = tk.Tk()
+        apply_theme(self.root)
+        self.root.title("PrinterAuto")
+        set_icon(self.root)
+        self.root.geometry("980x640")
+
+        bar = ttk.Frame(self.root)
+        bar.pack(fill="x", padx=12, pady=(10, 0))
+        ttk.Label(bar, text="Принтер:").pack(side="left")
+        self.pick = ttk.Combobox(bar, state="readonly", width=45)
+        self.pick.pack(side="left", padx=6)
+        self.pick.bind("<<ComboboxSelected>>",
+                       lambda e: self.pick.current() >= 0 and self.show(self.order[self.pick.current()]))
+        ttk.Button(bar, text="Обновить список принтеров", command=self.refresh).pack(side="left", padx=6)
+        self.status = ttk.Label(bar, text="", foreground="#888")
+        self.status.pack(side="left", padx=6)
+
+        self.content = ttk.Frame(self.root)
+        self.content.pack(fill="both", expand=True)
+        self.empty = ttk.Label(self.content, font=("Segoe UI", 12), foreground="#666", justify="center",
+                               text="Принтер не найден.\n\nПодключите струйный принтер по USB и включите его —\n"
+                                    "он появится сам, или нажмите «Обновить список принтеров».")
+        self.empty.pack(expand=True)
+        self.order = []  # interface paths in the picker
+        self.current = None
+
+        self.seen = {}
+        self.new = queue.Queue()
+        threading.Thread(target=self.watch, daemon=True).start()
+        self.root.after(300, self.check_new)
+
+    # ---- picker / panels
+    def show(self, path):
+        if self.current in OPEN:
+            OPEN[self.current].pack_forget()
+        self.empty.pack_forget()
+        self.current = path
+        OPEN[path].pack(fill="both", expand=True)
+        self.pick.current(self.order.index(path))
+
+    def _sync_picker(self):
+        self.pick["values"] = [OPEN[p].p.title() + (f"  SN {OPEN[p].p.serial}" if OPEN[p].p.serial else "")
+                               for p in self.order]
+        if not self.order:
+            self.pick.set("")
+            if self.current in OPEN:
+                OPEN[self.current].pack_forget()
+            self.current = None
+            self.empty.pack(expand=True)
+
+    def add(self, info):
+        path = info["path"]
+        if path in self.order:
+            return
+        model = f"{info.get('MFG', '')} {info.get('MDL', '')}"
+        if any(x.lower() in model.lower() for x in CONFIG.get("ignore_models", [])):
+            return
+        if path not in OPEN:  # replugged while its panel was still busy -> reuse it
+            p = vendors.make(info)
+            if not p:
+                self.status.configure(text=f"неизвестная марка: {model}")
+                return
+            Session(self.content, p)
+        self.order.append(path)
+        self._sync_picker()
+        self.show(path)
+
+    def gone(self, path):
+        if path not in self.order:
+            return
+        self.order.remove(path)
+        s = OPEN.get(path)
+        if s and not s.busy:
+            s.destroy()
+        elif s:
+            s.pack_forget()
+        if self.current == path:
+            self.current = None
+            if self.order:
+                self._sync_picker()
+                self.show(self.order[-1])
+                return
+        self._sync_picker()
+
+    def refresh(self):
+        """«Обновить список принтеров»: re-read the USB printers now."""
+        def work():
+            try:
+                found = {p["path"]: p for p in usbio.list_printers()}
+            except Exception as e:
+                file_log(f"refresh error: {e}")
+                return
+            for path in [p for p in self.order if p not in found and p not in RENUMBERING]:
+                self.new.put(("gone", path))
+            for info in found.values():
+                self.new.put(("add", info))
+            self.new.put(("count", len(found)))
+        self.status.configure(text="ищу…")
+        threading.Thread(target=work, daemon=True).start()
+
+    def watch(self):
+        import adjprog
+        adjprog.kill_orphans()
+        cleanup_at = time.time() + 20  # tidy up once shortly after start
+        while True:
+            # never touch USB printers while an Adjustment Program talks to one
+            if adjprog.adjprog_running():
+                time.sleep(3)
+                continue
+            try:
+                now = {p["path"]: p for p in usbio.list_printers()}
+            except Exception as e:
+                file_log(f"watch error: {e}")
+                now = {}
+            for path, info in now.items():
+                if path not in self.seen and path not in RENUMBERING:
+                    self.new.put(("add", info))
+            for path in self.seen:
+                if path not in now and path not in RENUMBERING:
+                    self.new.put(("gone", path))
+                    cleanup_at = time.time() + 15  # a printer was unplugged
+            self.seen = now
+            if cleanup_at and time.time() >= cleanup_at and not RENUMBERING:
+                cleanup_at = 0
+                self.cleanup()
+            time.sleep(3)
+
+    def cleanup(self):
+        try:
+            removed = drivers.cleanup_stale_queues(CONFIG.get("cleanup_queues_brands", []))
+        except Exception as e:
+            file_log(f"cleanup error: {e}")
+            return
+        for line in removed:
+            file_log("уборка: " + line)
+
+    def check_new(self):
+        while not self.new.empty():
+            kind, arg = self.new.get()
+            if kind == "add":
+                self.add(arg)
+            elif kind == "gone":
+                self.gone(arg)
+            elif kind == "count":
+                self.status.configure(text="" if arg else "ничего не найдено")
+        self.root.after(500, self.check_new)
+
+
+def selftest():
+    """--selftest: check that everything the program needs loads on this PC; result in selftest.log."""
+    lines = [f"PrinterAuto selftest {time.strftime('%Y-%m-%d %H:%M:%S')}  folder: {HERE}"]
+    for name in ("adjprog", "errors", "sv_ttk", "win32ui", "pywinauto"):
+        try:
+            __import__(name)
+            lines.append(f"ok    import {name}")
+        except Exception as e:
+            lines.append(f"FAIL  import {name}: {e}")
+    try:
+        import adjprog
+        idx = adjprog.build_index()
+        models = sorted({m for rec in idx.values() for m in rec["models"]})
+        lines.append(f"ok    AdjProg: {len(idx)} программ, модели: {', '.join(models)}")
+    except Exception as e:
+        lines.append(f"FAIL  AdjProg index: {e}")
+    try:
+        lines.append(f"ok    USB-принтеры: {[p.get('MDL') for p in usbio.list_printers()]}")
+    except Exception as e:
+        lines.append(f"FAIL  USB: {e}")
+    (HERE / "selftest.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+        sys.exit(0)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    mutex = k32.CreateMutexW(None, False, "Global\\PrinterAutoSingleton")
+    if ctypes.get_last_error() == 183:  # already running (e.g. desktop shortcut) -> bring it up
+        h = ctypes.windll.user32.FindWindowW(None, "PrinterAuto")
+        if h:
+            ctypes.windll.user32.ShowWindow(h, 9)  # SW_RESTORE
+            ctypes.windll.user32.SetForegroundWindow(h)
+        sys.exit(0)
+    App().root.mainloop()

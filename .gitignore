@@ -1,0 +1,18 @@
+# environment / build
+venv/
+epc/
+build/
+dist/
+__pycache__/
+*.spec
+
+# Adjustment programs are third-party Epson software — never publish them
+adjprog/
+adjprog_index.json
+
+# machine-local state
+*.log
+*.reg
+last_*.txt
+backup_*/
+selftest.log
