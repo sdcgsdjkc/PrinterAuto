@@ -19,6 +19,7 @@ HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__
 INDEX_FILE = HERE / "adjprog_index.json"
 CONFIG = json.loads((HERE / "config.json").read_text(encoding="utf-8"))
 STORE = HERE / "adjprog"  # AdjProgs travel with the program: copy the PrinterAuto folder to another PC and they work
+COMPAT_FILE = HERE / "adjprog_compat.json"  # learned "this printer model is served by that AdjProg model" pairs
 
 
 def _abs(p):
@@ -290,11 +291,144 @@ def _build_index(force):
     return idx
 
 
+_compat_lock = threading.Lock()
+_trial = {}  # printer model -> AdjProg model tried right now; remembered only if the whole operation succeeds
+
+
+def _compat_load():
+    """Learned compatibility pairs: [{'printer', 'adjprog', 'uses', 'last'}] (normalized models)."""
+    try:
+        data = json.loads(COMPAT_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = data.get("entries", []) if isinstance(data, dict) else data
+    out = []
+    for e in entries if isinstance(entries, list) else []:
+        try:
+            printer, prog = norm_model(e["printer"]), norm_model(e["adjprog"])
+        except (KeyError, TypeError):
+            continue
+        if printer and prog and printer != prog:
+            try:
+                uses = max(1, int(e.get("uses", 1)))
+            except (TypeError, ValueError):
+                uses = 1
+            out.append({"printer": printer, "adjprog": prog, "uses": uses, "last": str(e.get("last", ""))})
+    return out
+
+
+def _compat_save(entries):
+    data = {"version": 1, "entries": sorted(entries, key=lambda e: (e["printer"], -e["uses"], e["adjprog"]))}
+    COMPAT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def add_compat(printer, adjprog_model, uses=1, last=None):
+    """Remember (or reinforce) that an AdjProg for adjprog_model works for this printer model."""
+    printer, prog = norm_model(printer), norm_model(adjprog_model)
+    if not printer or not prog or printer == prog:
+        return None
+    with _compat_lock:
+        entries = _compat_load()
+        stamp = last or time.strftime("%Y-%m-%dT%H:%M:%S")
+        hit = next((e for e in entries if e["printer"] == printer and e["adjprog"] == prog), None)
+        if hit:
+            hit["uses"] += uses
+            hit["last"] = max(hit["last"], stamp)
+        else:
+            hit = {"printer": printer, "adjprog": prog, "uses": uses, "last": stamp}
+            entries.append(hit)
+        _compat_save(entries)
+    return hit
+
+
+def begin_trial(printer, adjprog_model):
+    """Use a pair for this run only: end_trial(ok=True) remembers it, ok=False forgets it."""
+    _trial[norm_model(printer)] = norm_model(adjprog_model)
+
+
+def end_trial(printer, ok):
+    """Finish a trial: remember the pair only if the whole operation succeeded. -> AdjProg model or None."""
+    prog = _trial.pop(norm_model(printer), None)
+    if ok and prog:
+        try:
+            add_compat(printer, prog)
+        except OSError as e:
+            log(f"не удалось запомнить совместимость {printer} -> {prog}: {e}")
+    return prog
+
+
+def note_use(model, prog_model):
+    """A printer was actually serviced by an AdjProg of another model: reinforce that pair."""
+    if norm_model(model) in _trial:
+        return  # the result is not known yet: end_trial writes it only if everything succeeds
+    if norm_model(prog_model) not in _model_names(model)[1:]:
+        return
+    try:
+        add_compat(model, prog_model)
+    except OSError as e:
+        log(f"не удалось запомнить совместимость {model} -> {prog_model}: {e}")
+
+
+def remove_compat(printer, adjprog_model):
+    """Forget a pair (e.g. it turned out not to work). -> True if it was there."""
+    printer, prog = norm_model(printer), norm_model(adjprog_model)
+    with _compat_lock:
+        entries = _compat_load()
+        left = [e for e in entries if not (e["printer"] == printer and e["adjprog"] == prog)]
+        if len(left) != len(entries):
+            _compat_save(left)
+            return True
+    return False
+
+
+def compat_entries():
+    return _compat_load()
+
+
+def compat_export():
+    return {"version": 1, "entries": _compat_load()}
+
+
+def compat_import(path):
+    """Merge an exported list into the local one; returns how many pairs were merged."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries = data.get("entries", []) if isinstance(data, dict) else data
+    n = 0
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and e.get("printer") and e.get("adjprog"):
+            add_compat(e["printer"], e["adjprog"], int(e.get("uses", 1) or 1), e.get("last"))
+            n += 1
+    return n
+
+
+def _model_names(model):
+    """The model plus its equivalents, normalized: config adjprog_aliases + learned pairs,
+    e.g. an AdjProg built for L3110 also serves L3100."""
+    names = [norm_model(model)]
+    trial = _trial.get(names[0])
+    if trial and trial not in names:
+        names.append(trial)
+    aliases = CONFIG.get("adjprog_aliases", {})
+    for key, value in aliases.items():
+        if norm_model(key) != names[0]:
+            continue
+        for alias in (value if isinstance(value, list) else [value]):
+            a = norm_model(alias)
+            if a and a not in names:
+                names.append(a)
+    for e in _compat_load():
+        if e["printer"] == names[0] and e["adjprog"] not in names:
+            names.append(e["adjprog"])
+    return names
+
+
 def find_exe(model):
-    """-> (absolute exe path, model name as AdjProg lists it); copies inside the program folder win."""
-    want = norm_model(model)
-    hits = [(_abs(exe), m) for exe, rec in build_index().items() for m in rec["models"] if norm_model(m) == want]
-    hits.sort(key=lambda h: STORE not in h[0].parents)
+    """-> (absolute exe path, model name as AdjProg lists it); exact model first, then aliases,
+    copies inside the program folder win."""
+    names = _model_names(model)
+    hits = [(_abs(exe), m) for exe, rec in build_index().items() for m in rec["models"]
+            if norm_model(m) in names]
+    hits.sort(key=lambda h: (norm_model(h[1]) != names[0], STORE not in h[0].parents))
     return (str(hits[0][0]), hits[0][1]) if hits else (None, None)
 
 
@@ -304,14 +438,29 @@ class NoAdjProg(LookupError):
     """No Adjustment Program for this model, none could be downloaded — ask the technician for a file."""
 
 
+class UnsupportedModel(LookupError):
+    """The chosen AdjProg does not list this model; supported = the models it does list."""
+
+    def __init__(self, model, supported):
+        self.model, self.supported = model, supported
+        super().__init__(f"выбранная программа не поддерживает {model}"
+                         + (f" (она для {', '.join(supported)})" if supported else ""))
+
+
 def _defender_check(file):
     defender = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Windows Defender" / "MpCmdRun.exe"
     if defender.exists():
         res = subprocess.run([str(defender), "-Scan", "-ScanType", "3", "-File", str(file), "-DisableRemediation"],
                              capture_output=True, text=True, encoding="cp866", errors="replace",
                              creationflags=subprocess.CREATE_NO_WINDOW)
-        if res.returncode == 2:
+        out = ((res.stdout or "") + (res.stderr or "")).strip()
+        # MpCmdRun returns 2 both for "threat found" and when Defender is disabled / the scan could not run
+        failed = re.search(r"product/feature disabled|0x80004005|could not be started|failed with hr", out, re.I)
+        threat = re.search(r"threat|malware|virus|trojan|hacktool|угроз|вирус", out, re.I)
+        if res.returncode == 2 and threat and not failed:
             raise RuntimeError(f"Защитник Windows нашёл угрозу в {Path(file).name} — не беру")
+        if res.returncode == 2:
+            log(f"Защитник Windows не смог проверить {Path(file).name} (отключён?) — пропускаю проверку")
 
 
 def _unpack(file, dest):
@@ -350,7 +499,9 @@ def import_adjprog(src, model, status=log):
         shutil.copytree(folder, dest / folder.name, dirs_exist_ok=True)
     exe, m = find_exe(model)
     if not exe:
-        raise LookupError(f"выбранная программа не поддерживает {model}")
+        supported = sorted({m for key, rec in build_index().items() for m in rec["models"]
+                            if dest in _abs(key).parents})
+        raise UnsupportedModel(model, supported)
     status(f"AdjProg для {model} сохранён в программе: {_rel(exe)}")
     return exe, m
 
@@ -478,6 +629,7 @@ def _open_item(model, item, status, port=None):
         lb.select(items.index(item))
         _ok_near(lb).click()
         time.sleep(2)
+        note_use(model, prog_model)
         return p, app
     except BaseException:
         _kill(p, app)

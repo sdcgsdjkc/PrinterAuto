@@ -9,7 +9,7 @@ import time
 import tkinter as tk
 import traceback
 from pathlib import Path
-from tkinter import filedialog, ttk, scrolledtext
+from tkinter import filedialog, messagebox, ttk, scrolledtext
 
 import drivers
 import errors
@@ -171,7 +171,7 @@ class Session(ttk.Frame):
 
     def adj(self, fn, *a, **kw):
         """Call an AdjProg flow; if there is no AdjProg for this model, let the technician pick one (it is then
-        stored inside PrinterAuto) and retry."""
+        stored inside PrinterAuto), try it, and remember the model pair only if the operation succeeds."""
         import adjprog
         try:
             return fn(*a, **kw)
@@ -182,9 +182,58 @@ class Session(ttk.Frame):
                 filetypes=[("AdjProg", "*.exe *.zip *.rar *.7z"), ("Все файлы", "*.*")]))
             if not path:
                 raise RuntimeError("AdjProg не выбран")
-            adjprog.import_adjprog(path, self.p.model, self.detail)
+            try:
+                adjprog.import_adjprog(path, self.p.model, self.detail)
+            except adjprog.UnsupportedModel as e:
+                if not e.supported:
+                    raise
+                self.say(f"В выбранной программе нет {self.p.model} — она для {', '.join(e.supported)}")
+                chosen = self._pick_adjprog_model(e.supported)
+                if not chosen:
+                    raise RuntimeError("AdjProg не выбран")
+                self.say(f"Пробую {chosen} для {self.p.model} — совместимость запомню только при успехе")
+                adjprog.begin_trial(self.p.model, chosen)
+                try:
+                    res = fn(*a, **kw)
+                except BaseException as err:
+                    adjprog.end_trial(self.p.model, ok=False)
+                    self.say(f"С {chosen} не получилось ({err}) — совместимость не запоминаю")
+                    raise
+                adjprog.end_trial(self.p.model, ok=True)
+                self.say(f"Сработало: {self.p.model} обслуживается программой для {chosen}")
+                return res
             self.say(f"AdjProg для {self.p.model} сохранён в программе")
             return fn(*a, **kw)
+
+    def _pick_adjprog_model(self, models):
+        """Dialog (on the Tk thread): which AdjProg model to use for this printer. -> model or None."""
+        def dialog():
+            win = tk.Toplevel(self)
+            win.title("Совместимость Adjustment program")
+            win.transient(self.winfo_toplevel())
+            win.resizable(False, False)
+            ttk.Label(win, text=f"В выбранной Adjustment program нет модели {self.p.model}.\nОна поддерживает:",
+                      justify="left").pack(anchor="w", padx=12, pady=(12, 4))
+            ttk.Label(win, foreground="#888", justify="left",
+                      text="Программа попробует её и запомнит совместимость только при успехе."
+                      ).pack(anchor="w", padx=12)
+            var = tk.StringVar(value=models[0])
+            ttk.Combobox(win, values=models, textvariable=var, state="readonly", width=36).pack(fill="x", padx=12, pady=4)
+            res = {}
+
+            def ok():
+                res["v"] = var.get()
+                win.destroy()
+
+            row = ttk.Frame(win)
+            row.pack(fill="x", padx=12, pady=(4, 12))
+            ttk.Button(row, text="Использовать", command=ok).pack(side="right")
+            ttk.Button(row, text="Отмена", command=win.destroy).pack(side="right", padx=(0, 6))
+            win.grab_set()
+            win.focus_force()
+            self.wait_window(win)
+            return res.get("v")
+        return self.ask_main(dialog)
 
     def say(self, msg):
         """Main window: short, for the technician."""
@@ -482,6 +531,7 @@ class App:
         self.pick.bind("<<ComboboxSelected>>",
                        lambda e: self.pick.current() >= 0 and self.show(self.order[self.pick.current()]))
         ttk.Button(bar, text="Обновить список принтеров", command=self.refresh).pack(side="left", padx=6)
+        ttk.Button(bar, text="Совместимость AdjProg", command=self.show_compat).pack(side="left", padx=6)
         self.status = ttk.Label(bar, text="", foreground="#888")
         self.status.pack(side="left", padx=6)
 
@@ -567,6 +617,75 @@ class App:
             self.new.put(("count", len(found)))
         self.status.configure(text="ищу…")
         threading.Thread(target=work, daemon=True).start()
+
+    def show_compat(self):
+        """Learned AdjProg compatibility list: view, export to another PC, import from one."""
+        import adjprog
+        win = tk.Toplevel(self.root)
+        win.title("Совместимость Adjustment Program")
+        win.geometry("720x420")
+        set_icon(win)
+        tv = ttk.Treeview(win, columns=("uses", "last"), height=12)
+        tv.heading("#0", text="Принтер  →  AdjProg")
+        tv.column("#0", width=360)
+        tv.heading("uses", text="Использований")
+        tv.column("uses", width=110, anchor="center")
+        tv.heading("last", text="Последний раз")
+        tv.column("last", width=160)
+        tv.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        ttk.Label(win, foreground="#666",
+                  text="Список пополняется сам, когда AdjProg одной модели успешно обслуживает другую."
+                  ).pack(anchor="w", padx=10)
+
+        rows = {}
+
+        def render():
+            tv.delete(*tv.get_children())
+            rows.clear()
+            for e in adjprog.compat_entries():
+                iid = tv.insert("", "end", text=f"{e['printer']}  →  {e['adjprog']}",
+                                values=(e["uses"], e["last"][:16].replace("T", " ")))
+                rows[iid] = (e["printer"], e["adjprog"])
+
+        def remove():
+            sel = tv.selection()
+            if not sel:
+                return
+            printer, prog = rows[sel[0]]
+            if messagebox.askyesno("PrinterAuto", f"Удалить совместимость {printer} → {prog}?", parent=win):
+                adjprog.remove_compat(printer, prog)
+                render()
+
+        render()
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=10, pady=10)
+
+        def export():
+            path = filedialog.asksaveasfilename(parent=win, title="Экспорт списка совместимости",
+                                               defaultextension=".json", initialfile="adjprog_compat.json",
+                                               filetypes=[("JSON", "*.json")])
+            if path:
+                Path(path).write_text(json.dumps(adjprog.compat_export(), ensure_ascii=False, indent=1),
+                                      encoding="utf-8")
+                self.status.configure(text=f"список совместимости сохранён: {path}")
+
+        def import_():
+            path = filedialog.askopenfilename(parent=win, title="Импорт списка совместимости",
+                                             filetypes=[("JSON", "*.json"), ("Все файлы", "*.*")])
+            if not path:
+                return
+            try:
+                n = adjprog.compat_import(path)
+            except Exception as e:
+                messagebox.showerror("PrinterAuto", f"Не удалось импортировать: {e}", parent=win)
+                return
+            render()
+            messagebox.showinfo("PrinterAuto", f"Объединено записей: {n}", parent=win)
+
+        ttk.Button(row, text="Обновить", command=render).pack(side="left")
+        ttk.Button(row, text="Удалить", command=remove).pack(side="left", padx=(6, 0))
+        ttk.Button(row, text="Импорт…", command=import_).pack(side="right")
+        ttk.Button(row, text="Экспорт…", command=export).pack(side="right", padx=(0, 6))
 
     def watch(self):
         import adjprog

@@ -11,6 +11,7 @@ adjprog/
 adjprog_index.json
 
 # machine-local state
+adjprog_compat.json
 *.log
 *.reg
 last_*.txt
