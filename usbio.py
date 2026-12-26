@@ -8,6 +8,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import re
+import threading
 import time
 import uuid
 import winreg
@@ -180,113 +181,202 @@ def read_raw(path, seconds=3.0, done=None):
 
 
 class D4:
-    """Minimal IEEE 1284.4 (D4) client for Epson inkjets, as gutenprint's d4lib: enter packet mode, open the
-    EPSON-CTRL channel, exchange one command, close, exit. Used for the 'st' status query."""
+    """IEEE 1284.4 (D4) client for Epson inkjets (same handshake as open-source EWR / gutenprint d4lib):
+    EJL enter -> Init -> GetSocketID(service) -> OpenChannel -> one command -> reply -> CloseChannel -> Exit.
+
+    Unlike the old version it frames packets by their length field and returns as soon as a whole reply has
+    arrived (end-of-message bit or a packet shorter than the negotiated MTU): a status query takes ~30 ms."""
 
     ENTER = b"\x00\x00\x00\x1b\x01@EJL 1284.4\n@EJL\n@EJL\n"
+    SOCKET_CTRL = 0x02  # well-known EPSON-CTRL socket if GetSocketID is not answered
 
-    def __init__(self, path):
+    def __init__(self, path, reply_timeout=1.2):
         self.h = _open(path, FILE_FLAG_OVERLAPPED)
         self.ev = kernel32.CreateEventW(None, True, False, None)
         self.buf = b""
+        self.closed = False
+        self.reply_timeout = reply_timeout
+        self.sock = 0
+        self.mtu_to_printer = 256
+        self.mtu_to_host = 256
+        self.send_credit = 0
+        self.started = False
+        self.channel = False
 
     def close(self):
-        kernel32.CloseHandle(self.ev)
-        kernel32.CloseHandle(self.h)
+        if not self.closed:
+            self.closed = True
+            kernel32.CloseHandle(self.ev)
+            kernel32.CloseHandle(self.h)
 
-    def _write(self, data):
-        _overlapped_write(self.h, self.ev, data, 3)
+    def _write(self, data, timeout=2.0):
+        _overlapped_write(self.h, self.ev, data, timeout)
 
-    def _fill(self, timeout):
+    def _read(self, timeout):
+        """One chunk from bulk-in; None on timeout."""
         ov = _OVERLAPPED(hEvent=self.ev)
         n = wt.DWORD()
         b = ctypes.create_string_buffer(4096)
-        if not kernel32.ReadFile(self.h, b, 4096, ctypes.byref(n), ctypes.byref(ov)) \
-                and ctypes.get_last_error() != 997:
-            return
-        if kernel32.WaitForSingleObject(self.ev, int(timeout * 1000)) != 0:
+        ok = kernel32.ReadFile(self.h, b, 4096, ctypes.byref(n), ctypes.byref(ov))
+        if not ok and ctypes.get_last_error() != 997:  # ERROR_IO_PENDING
+            raise OSError(ctypes.get_last_error(), "чтение из принтера не удалось")
+        if kernel32.WaitForSingleObject(self.ev, max(1, int(timeout * 1000))) != 0:
             kernel32.CancelIo(self.h)
             kernel32.GetOverlappedResult(self.h, ctypes.byref(ov), ctypes.byref(n), True)
-            return
+            return None
         if kernel32.GetOverlappedResult(self.h, ctypes.byref(ov), ctypes.byref(n), False):
-            self.buf += b.raw[:n.value]
+            return b.raw[:n.value]
+        return None
 
-    def packet(self, sock, timeout=4.0):
-        """Next D4 packet for socket `sock` -> payload (other packets / stray status text are dropped)."""
+    def _packet(self, timeout):
+        """Next whole D4 packet (6-byte header + payload) or None on timeout. Framing is by the length field."""
         end = time.time() + timeout
-        while time.time() < end:
-            while len(self.buf) >= 6:
+        while True:
+            while len(self.buf) >= 2 and self.buf[0] != self.buf[1]:
+                self.buf = self.buf[1:]  # stray byte before a header (Epson opens sock -> sock)
+            if len(self.buf) >= 4:
                 ln = self.buf[2] << 8 | self.buf[3]
-                if ln < 6 or self.buf[0] != self.buf[1] or self.buf[0] not in (0, sock):
-                    self.buf = self.buf[1:]  # resync: not a packet header
+                if ln < 6:
+                    self.buf = self.buf[1:]
                     continue
-                if len(self.buf) < ln:
+                if len(self.buf) >= ln:
+                    pkt, self.buf = self.buf[:ln], self.buf[ln:]
+                    return pkt
+            left = end - time.time()
+            if left <= 0:
+                return None
+            data = self._read(left)
+            if data:
+                self.buf += data
+
+    @staticmethod
+    def _frame(payload, credit=1, psid=0, ssid=0):
+        total = len(payload) + 6
+        return bytes([psid, ssid, total >> 8, total & 0xFF, credit, 0]) + payload
+
+    def _transact(self, payload, timeout=None):
+        """Transaction on the control socket (Init, GetSocketID, OpenChannel, credit, CloseChannel, Exit).
+        Returns the reply payload: [cmd|0x80, status, ...]; raises if the printer rejects or doesn't answer."""
+        self._write(self._frame(payload, credit=1))
+        end = time.time() + (timeout or self.reply_timeout)
+        while True:
+            pkt = self._packet(max(0.001, end - time.time()))
+            if pkt is None:
+                raise TimeoutError("принтер не ответил")
+            if pkt[0] != 0 or pkt[1] != 0 or len(pkt) < 8 or pkt[6] != (payload[0] | 0x80):
+                continue  # data / unrelated transaction packet
+            if pkt[7] != 0:
+                raise OSError(f"D4: команда {payload[0]:02X} отклонена ({pkt[7]:02X})")
+            return pkt[6:]
+
+    def _credit(self, payload, timeout=None):
+        r = self._transact(payload, timeout)
+        return (r[4] << 8 | r[5]) if len(r) >= 6 else 0
+
+    def query(self, service, command, timeout=1.2):
+        """Enter packet mode, open `service`, send `command`, return the reply bytes; always leaves packet mode."""
+        data = b""
+        try:
+            self._write(self.ENTER)
+            self._packet(0.15)  # some firmware answers EJL enter with a short pre-session packet: absorb it
+            self._transact(b"\x00\x10")  # Init
+            self.started = True
+            r = self._transact(bytes([0x09]) + service.encode())  # GetSocketID
+            self.sock = r[2] if len(r) >= 3 and r[2] else self.SOCKET_CTRL
+            sock = self.sock
+            # OpenChannel: propose MTU 256/256, zero initial credit, unlimited outstanding
+            r = self._transact(bytes([0x01, sock, sock, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]))
+            if len(r) >= 8:
+                self.mtu_to_printer = (r[4] << 8 | r[5]) or 256
+                self.mtu_to_host = (r[6] << 8 | r[7]) or 256
+            self.send_credit = (r[8] << 8 | r[9]) if len(r) >= 10 else 0
+            self.channel = True
+            # Give the printer one credit so it may send its reply, ask for send credit if we have none
+            self._transact(bytes([0x03, sock, sock, 0x00, 0x01]))
+            if self.send_credit <= 0:
+                self.send_credit += self._credit(bytes([0x04, sock, sock, 0xFF, 0xFF, 0x00, 0x01]))
+            if self.send_credit <= 0:
+                raise OSError("D4: принтер не выдал кредит на отправку")
+            chunk = max(1, self.mtu_to_printer - 6)
+            rest = command
+            while True:
+                if self.send_credit <= 0:
+                    self.send_credit += self._credit(bytes([0x04, sock, sock, 0xFF, 0xFF, 0x00, 0x01]))
+                    if self.send_credit <= 0:
+                        raise OSError("D4: принтер не выдал кредит на отправку")
+                self._write(self._frame(rest[:chunk], credit=0, psid=sock, ssid=sock))
+                self.send_credit -= 1
+                rest = rest[chunk:]
+                if not rest:
                     break
-                pkt, self.buf = self.buf[:ln], self.buf[ln:]
-                if pkt[0] == sock:
-                    return pkt[6:]
-            self._fill(max(0.05, end - time.time()))
-        raise TimeoutError("принтер не ответил")
-
-    def send(self, sock, payload, credit=0):
-        self._write(bytes([sock, sock, (len(payload) + 6) >> 8, (len(payload) + 6) & 0xFF, credit, 0]) + payload)
-
-    def transact(self, payload):
-        self.send(0, payload, credit=1)
-        reply = self.packet(0)
-        if not reply or reply[0] != payload[0] | 0x80:
-            raise OSError(f"D4: неожиданный ответ {reply[:4].hex()}")
-        if len(reply) > 1 and reply[1] != 0:
-            raise OSError(f"D4: команда {payload[0]:02X} отклонена ({reply[1]:02X})")
-        return reply
-
-    def query(self, service, command, timeout=4.0):
-        """Open `service`, send `command`, return the reply bytes; always leaves packet mode."""
-        self.buf = b""
-        self._fill(0.2)  # drop anything pending
-        self.buf = b""
-        self._write(self.ENTER)
-        try:  # from here on the printer may be in packet mode: always send Exit, even if Init fails
-            self._fill(1.0)
-            self.buf = b""
-            self.transact(bytes([0x00, 0x10]))  # Init
-            sock = self.transact(bytes([0x09]) + service.encode())[2]  # GetSocketID
-            # OpenChannel; result 05 = "use my packet sizes" (reply carries them) -> retry with those
-            open_cmd = bytes([0x01, sock, sock, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00])
-            self.send(0, open_cmd, credit=1)
-            r = self.packet(0)
-            if len(r) >= 8 and r[1] == 0x05:
-                self.send(0, bytes([0x01, sock, sock]) + r[4:8] + b"\x00\x00", credit=1)
-                r = self.packet(0)
-            if len(r) < 2 or r[0] != 0x81 or r[1] != 0:
-                raise OSError(f"D4: канал не открылся ({r[:2].hex()})")
-            credit = r[10] << 8 | r[11] if len(r) >= 12 else 0
-            if not credit:
-                self.transact(bytes([0x04, sock, sock, 0x00, 0x01]))  # CreditRequest
-            self.transact(bytes([0x03, sock, sock, 0x00, 0x08]))  # give the printer credit to answer
-            self.send(sock, command)
-            data, end = b"", time.time() + timeout
-            while time.time() < end:
-                try:
-                    data += self.packet(sock, timeout=min(1.0, end - time.time()))
-                except TimeoutError:
+            # Read reply fragments until end-of-message, a packet shorter than the MTU, or silence
+            mtu_payload = max(1, self.mtu_to_host - 6)
+            end = time.time() + timeout
+            while True:
+                left = end - time.time()
+                if left <= 0:
+                    break
+                pkt = self._packet(left)
+                if pkt is None:
                     if data:
                         break
-            self.transact(bytes([0x02, sock, sock, 0x00]))  # CloseChannel
+                    raise TimeoutError("принтер не ответил")
+                if pkt[0] != sock:
+                    continue  # transaction packet (credit reply etc.), not data
+                part = pkt[6:]
+                data += part
+                if not part:
+                    continue
+                if (pkt[5] & 0x01) or len(part) < mtu_payload:
+                    break  # end-of-message or short packet = whole reply
+                try:  # reply continues in another fragment: grant the printer one more credit
+                    self._transact(bytes([0x03, sock, sock, 0x00, 0x01]))
+                except Exception:
+                    break
             return data
         finally:
+            self._close_session()
+
+    def _close_session(self):
+        if self.channel:
             try:
-                self.transact(bytes([0x08]))  # Exit packet mode
+                self._transact(bytes([0x02, self.sock, self.sock, 0x00]), timeout=0.3)  # CloseChannel
             except Exception:
                 pass
+            self.channel = False
+        if self.started:
+            try:
+                self._transact(bytes([0x08]), timeout=0.3)  # Exit packet mode
+            except Exception:
+                pass
+            self.started = False
 
 
-def d4_query(path, service, command, timeout=4.0):
-    d = D4(path)
+_d4_lock = threading.Lock()  # one D4 session at a time: two of them would take each other's replies
+
+
+def d4_exclusive():
+    """The D4 channel lock: held for a whole query and for the whole run of another program that talks to the
+    printer's D4 channel (EWR subprocess). Two D4 clients at once would take each other's replies."""
+    return _d4_lock
+
+
+def d4_busy():
+    """True while another D4 client (EWR) holds the printer's channel."""
+    return _d4_lock.locked()
+
+
+def d4_query(path, service, command, timeout=1.2):
+    if not _d4_lock.acquire(timeout=max(0.05, timeout)):
+        raise TimeoutError("D4 занят другим запросом")
     try:
-        return d.query(service, command, timeout)
+        d = D4(path, reply_timeout=max(timeout, 0.5))
+        try:
+            return d.query(service, command, timeout)
+        finally:
+            d.close()
     finally:
-        d.close()
+        _d4_lock.release()
 
 
 def vid_pid(path):

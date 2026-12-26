@@ -1,0 +1,19 @@
+EWR - Epson Waste Reset 1.6.2
+==============================
+
+Files in this folder:
+  ewr.exe        unmodified release binary (Windows x64)
+  database.json  unmodified model database shipped with the release
+  LICENSE        Apache License 2.0
+
+Source code and releases:
+  https://github.com/RxNaison/Epson-Waste-Reset
+  https://github.com/RxNaison/Epson-Waste-Reset/releases/tag/v1.6.2
+
+EWR is an independent open-source project, not affiliated with Seiko Epson
+Corporation. It is distributed under the Apache License, Version 2.0 (see
+LICENSE). PrinterAuto calls it as a separate program (ewr.exe --json
+--no-update) to read and reset Epson waste ink pad counters and to run print
+head maintenance over USB.
+
+The program is provided "AS IS", without warranties or conditions of any kind.

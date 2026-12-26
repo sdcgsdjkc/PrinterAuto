@@ -94,7 +94,7 @@ def _main_window(app, timeout=20):
         for w in app.windows():
             if w.is_visible() and w.class_name() == "#32770" and _is_main(w.handle):
                 return w
-        time.sleep(0.5)
+        time.sleep(0.15)
     raise TimeoutError("окно Adjustment Program не появилось")
 
 
@@ -110,7 +110,7 @@ def _find(app, cls, cid, timeout=10, visible=True):
                         return c
                 except Exception:
                     pass
-        time.sleep(0.3)
+        time.sleep(0.1)
     raise TimeoutError(f"не найден элемент {cls}#{cid}")
 
 
@@ -217,7 +217,7 @@ def _start(exe):
                     before.add(h)
         except Exception:
             pass  # window vanished between enumeration and connect — look again
-        time.sleep(0.5)
+        time.sleep(0.15)
     _kill(p, Application(backend="win32"))
     raise TimeoutError(f"{Path(exe).name}: окно Adjustment Program не появилось")
 
@@ -233,12 +233,27 @@ def _models_of(exe):
         _kill(p, app)
 
 
+_k32.OpenProcess.restype = ctypes.c_void_p
+_k32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+_k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.wintypes.UINT]
+_k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+
+def _terminate(pid):
+    """Kill a process by PID directly (no taskkill subprocess — saves ~0.2 s per process)."""
+    h = _k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+    if h:
+        _k32.TerminateProcess(h, 1)
+        _k32.CloseHandle(h)
+
+
 def _kill(p, app):
     try:
         for w in app.windows():
             try:
-                subprocess.run(["taskkill", "/F", "/PID", str(w.process_id())], capture_output=True,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
+                pid = w.process_id()
+                if pid and pid != p.pid:
+                    _terminate(pid)  # protected builds show the main window from a child process
             except Exception:
                 pass
     except Exception:
@@ -538,6 +553,7 @@ RU = [  # AdjProg message boxes -> Russian
     (r"this process will consume ink amount\s*(\S+)\s*for each color\.?", r"будет израсходовано \1 чернил каждого цвета."),
     (r"it takes\s*(\d+)\s*min\w*\s*for this process\.?", r"Займёт около \1 мин."),
     (r"please turn (the printer )?off( the printer)?\.?", "выключите принтер."),
+    (r"please select parts", "не выбраны счётчики для сброса."),
     (r"^[^.]*\b(finished|completed|ended)\b[^.]*\.?", "завершено успешно."),
     (r"\s*\[g\]", " г"),
 ]
@@ -570,18 +586,20 @@ def _popups(app, ignore, seconds, status, stop_words=()):
             kids = w.children()
             if len(kids) > 8 or any(c.class_name() in ("ListBox", "SysTabControl32", "Edit") for c in kids):
                 continue  # not a message box: main window / work pages / info panels
+            title = w.window_text().strip()
             txt = " ".join(c.window_text() for c in w.children() if c.class_name() == "Static").strip()
             btn = next((c for c in w.children() if c.class_name() == "Button"
                         and c.window_text().replace("&", "") in ("OK", "Yes", "Да", "ОК")), None)
             if btn:
-                status(f"AdjProg: {ru(txt or w.window_text())}")
-                texts.append(txt)
+                report = f"{title}: {txt}" if title.lower() == "error" and "error" not in txt.lower() else txt
+                status(f"AdjProg: {ru(report or title)}")
+                texts.append(report)
                 btn.click()
                 ignore.add(w.handle)
                 end = max(end, time.time() + 3)
-                if any(s in txt.lower() for s in stop_words):
+                if any(s in report.lower() for s in stop_words):
                     return texts
-        time.sleep(0.4)
+        time.sleep(0.08)
     return texts
 
 
@@ -619,8 +637,8 @@ def _open_item(model, item, status, port=None):
             combo.select(prog_model)
         _pick_port(app, port, status)
         _ok_near(combo).click()
-        time.sleep(1)
-        _popups(app, set(), 2, status)
+        time.sleep(0.25)
+        _popups(app, set(), 0.5, status)
         _child(main, "Button", ID_PARTICULAR).click()
         lb = _find(app, "ListBox", ID_ITEMS_LIST)
         items = [t.strip() for t in lb.item_texts()]
@@ -628,7 +646,7 @@ def _open_item(model, item, status, port=None):
             raise LookupError(f"в этой Adjustment program нет пункта «{item}»")
         lb.select(items.index(item))
         _ok_near(lb).click()
-        time.sleep(2)
+        time.sleep(0.3)  # the work page itself is waited for by _find() of each operation's controls
         note_use(model, prog_model)
         return p, app
     except BaseException:
@@ -637,38 +655,97 @@ def _open_item(model, item, status, port=None):
 
 
 def _raise_on_error(msgs, step):
-    bad = [m for m in msgs if re.search(r"error|fail|ошибк|не удалось", m, re.I)]
+    bad = [m for m in msgs if re.search(r"error|fail|ошибк|не удалось|please select", m, re.I)]
     if bad:
         raise RuntimeError(f"{step}: {ru(bad[0])}")
 
 
-def _check_counters(app, status):
-    """Tick all waste counters, press Check -> [(points, percent or None), ...] (main, platen, ...)."""
+def _visible_controls(app, cls):
+    """{control_id: wrapper} of all visible controls of class `cls` on the work pages — one pass over the
+    windows instead of a fresh search (with its timeout) for every control id."""
+    out = {}
+    try:
+        for w in app.windows():
+            try:
+                if not w.is_visible():
+                    continue
+                for c in w.descendants():
+                    try:
+                        if c.class_name() == cls and c.control_id() not in out and c.is_visible():
+                            out[c.control_id()] = c
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _tick_counters(app, status):
+    """Tick all visible waste-counter checkboxes. Pressing Check clears them again (the page then asks
+    'Please select parts' if Initialize is pressed), so tick right before Initialize as well."""
+    ticked = []
+    buttons = _visible_controls(app, "Button")
     for cid in ID_WASTE_CHECKS:
         try:
-            cb = _find(app, "Button", cid, timeout=2)
-            if cb.is_enabled():
+            cb = buttons.get(cid)
+            if cb is None or not cb.is_enabled():
+                continue
+            if cb.get_check_state() != 1:
                 cb.check()
-        except TimeoutError:
+                if cb.get_check_state() != 1:
+                    cb.click()
+            if cb.get_check_state() == 1:
+                ticked.append(cid)
+        except Exception:
             pass
-    status("AdjProg: читаю счётчики памперса (Check)")
-    _find(app, "Button", ID_CHECK).click()
-    _raise_on_error(_popups(app, set(), 15, status), "чтение счётчиков")
+    status(f"AdjProg: отмечены счётчики {ticked}")
+    return ticked
+
+
+def _counter_values(app):
+    """[(points, percent or None), ...] currently shown in the waste-counter fields."""
+    edits = _visible_controls(app, "Edit")
     res = []
     for i, cid in enumerate(ID_WASTE_VALUES):
-        try:
-            points = _find(app, "Edit", cid, timeout=2).window_text().strip()
-        except TimeoutError:
-            continue
+        c = edits.get(cid)
+        points = c.window_text().strip() if c is not None else ""
         pct = None
         if i < len(ID_WASTE_PCT):
-            try:
-                pct = _find(app, "Edit", ID_WASTE_PCT[i], timeout=1).window_text().strip() or None
-            except TimeoutError:
-                pass
+            cp = edits.get(ID_WASTE_PCT[i])
+            pct = (cp.window_text().strip() or None) if cp is not None else None
         if points:
             res.append((points, pct))
     return res
+
+
+def _check_counters(app, status, timeout=8.0):
+    """Tick all waste counters, press Check -> [(points, percent or None), ...] (main, platen, ...).
+    Returns as soon as the fields have been refilled and settled (instead of waiting a fixed 15 s)."""
+    _tick_counters(app, status)
+    status("AdjProg: читаю счётчики памперса (Check)")
+    _find(app, "Button", ID_CHECK).click()
+    before = _counter_values(app)  # what the page showed before the read (e.g. the old value on re-check)
+    msgs, last, stable_since, saw_empty, end = [], None, 0.0, False, time.time() + timeout
+    while time.time() < end:
+        msgs += _popups(app, set(), 0.12, status)
+        _raise_on_error(msgs, "чтение счётчиков")
+        now = _counter_values(app)
+        if now != last:
+            last, stable_since = now, time.time()
+            if not now:
+                saw_empty = True  # the program cleared the fields -> a fresh read is coming
+        elif now:
+            settled = time.time() - stable_since
+            if settled >= 0.25 and (saw_empty or not before or now != before):
+                return now
+            if settled >= 1.0 and now == before:
+                return now  # same numbers re-read, fields never cleared
+        time.sleep(0.05)
+    if last:
+        return last
+    raise TimeoutError("AdjProg: счётчики памперса не появились (Check не ответил)")
 
 
 def read_pampers(model, status=log, port=None):
@@ -676,7 +753,7 @@ def read_pampers(model, status=log, port=None):
     try:
         return _check_counters(app, status)
     finally:
-        time.sleep(1)
+        time.sleep(0.2)
         _kill(p, app)
 
 
@@ -696,22 +773,42 @@ def read_info(model, status=log, port=None):
                 break
         return rows
     finally:
-        time.sleep(1)
+        time.sleep(0.2)
         _kill(p, app)
 
 
+def _counter_points(value):
+    m = re.search(r"\d+", str(value or ""))
+    return int(m.group()) if m else None
+
+
 def reset_pampers(model, status=log, port=None):
+    """Reset waste counters. -> (before, after): both [(points, percent), ...] read back from AdjProg;
+    raises if AdjProg did not confirm the reset or the counters did not go down."""
     p, app = _open_item(model, "Waste ink pad counter", status, port)
     try:
         before = _check_counters(app, status)
         status(f"счётчики до сброса: {before}")
+        # Check unticks the counters; Initialize resets only the ticked ones ("Please select parts" otherwise)
+        _tick_counters(app, status)
         status("AdjProg: сброс (Initialize)")
         _find(app, "Button", ID_INITIALIZE).click()
         msgs = _popups(app, set(), 40, status, stop_words=("off", "выключ", "power"))
         _raise_on_error(msgs, "сброс")
-        return before
+        if not any(re.search(r"off|выключ|power", m, re.I) for m in msgs):
+            raise RuntimeError("сброс: AdjProg не подтвердил сброс (не появилось сообщение «выключите принтер»)")
+        time.sleep(0.2)
+        after = _check_counters(app, status)
+        status(f"счётчики после сброса: {after}")
+        if not after or len(after) < len(before):
+            raise RuntimeError("сброс: не удалось перечитать счётчики после сброса")
+        for i, (b, a) in enumerate(zip(before, after)):
+            bp, ap = _counter_points(b[0]), _counter_points(a[0])
+            if bp and (ap is None or ap >= bp):
+                raise RuntimeError(f"сброс: счётчик не изменился (было {b[0]}, стало {a[0]})")
+        return before, after
     finally:
-        time.sleep(2)
+        time.sleep(0.3)
         _kill(p, app)
 
 
@@ -735,7 +832,7 @@ def ink_charge_cleaning(model, level, status=log, port=None):
         _raise_on_error(msgs, combo.item_texts()[level])
         return f"AdjProg: {combo.item_texts()[level]} выполнена"
     finally:
-        time.sleep(2)
+        time.sleep(0.3)
         _kill(p, app)
 
 

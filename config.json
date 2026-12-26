@@ -8,5 +8,7 @@
   "cleanup_queues_brands": ["EPSON"],
   "epson_max_port": 20,
   "cleaning_wait_seconds": {"Epson": 70, "Canon": 90, "HP": 120},
-  "ignore_models": ["XP-80", "LaserJet", "Laser 10", "MF3010", "Pantum"]
+  "ignore_models": ["XP-80", "LaserJet", "Laser 10", "MF3010", "Pantum"],
+  "ewr_auto_update": true,
+  "ewr_update_hours": 24
 }

@@ -72,10 +72,16 @@ def apply_theme(root):
 
 
 def set_icon(win):
+    """Logo for the title bar, Alt+Tab and the taskbar button (default=True: dialogs inherit it too)."""
+    places = [HERE / "printerauto.ico", Path(getattr(sys, "_MEIPASS", HERE)) / "printerauto.ico"]
+    ico = next((p for p in places if p.exists()), places[0])
     try:
-        win.iconbitmap(str(HERE / "printerauto.ico"))
+        win.iconbitmap(default=str(ico))
     except tk.TclError:
-        pass
+        try:
+            win.iconbitmap(str(ico))
+        except tk.TclError:
+            pass
 
 
 class Session(ttk.Frame):
@@ -101,6 +107,8 @@ class Session(ttk.Frame):
         self.state_lbl.pack(side="left", padx=(4, 0))
         self.idle_text = "Готов к работе"
         self.printing = False
+        self._live = None  # last live-status signature shown (see _check_state)
+        self._polling = False  # only one live-status thread at a time
         ttk.Label(self, text=AUTHOR, foreground="#888").pack(side="bottom", anchor="e", padx=12, pady=(0, 6))
 
         body = ttk.Frame(self)
@@ -147,7 +155,7 @@ class Session(ttk.Frame):
         ttk.Button(side, text="Логи", command=self.show_details).pack(side="bottom", fill="x", pady=2)
 
         self.after(100, self.pump)
-        self.after(5000, self.watch_jobs)
+        self.after(700, self.watch_state)
         self.run(self.start_flow)
 
     # ---- plumbing
@@ -271,32 +279,78 @@ class Session(ttk.Frame):
             self.idle_text, self.idle_kind = msg, kind
         self.q.put(("state", (msg, kind)))
 
-    def watch_jobs(self):
-        """Show «Идёт печать» while the Windows queue of this printer has jobs (checked every 2 s)."""
+    ST2_LIVE = {
+        "готов": ("Готов к работе", "ok"),
+        "прочистка": ("Идёт прочистка…", "busy"),
+        "занят": ("Принтер занят", "busy"),
+        "самопечать": ("Идёт самопечать…", "busy"),
+        "ожидание": ("Принтер ожидает…", "busy"),
+        "пауза": ("Пауза печати", "warn"),
+        "ошибка": ("Ошибка принтера", "error"),
+        "заводской режим (транспортировка)": ("Заводской режим", "busy"),
+    }
+
+    @classmethod
+    def st2_label(cls, state):
+        return cls.ST2_LIVE.get(state, (f"Принтер: {state}", "busy"))
+
+    def watch_state(self):
+        """Every 1.5 s: the Windows print queue + the printer's own live status (@BDC ST2 over D4, ~30 ms,
+        the same direct channel PrintHelp uses). Makes «Идёт печать» / «Идёт прочистка» appear immediately.
+        Paused while EWR/AdjProg works with the printer: our D4 query would cut into its session."""
         if not self.winfo_exists():
             return
-        if not self.busy and self.p.port:
-            def check():
+        if not self.busy and not self._polling and self.p.port:
+            import ewr
+            if not ewr.busy():
+                self._polling = True
+                threading.Thread(target=self._poll_thread, daemon=True).start()
+        self.after(1500, self.watch_state)
+
+    def _poll_thread(self):
+        try:
+            self._check_state()
+        finally:
+            self._polling = False
+
+    def _check_state(self):
+        jobs = []
+        try:
+            import win32print
+            for name, _ in drivers.queues_on(self.p.port):
+                h = win32print.OpenPrinter(name)
                 try:
-                    import win32print
-                    jobs = []
-                    for name, _ in drivers.queues_on(self.p.port):
-                        h = win32print.OpenPrinter(name)
-                        try:
-                            jobs += win32print.EnumJobs(h, 0, 10, 1)
-                        finally:
-                            win32print.ClosePrinter(h)
-                    if jobs:
-                        self.printing = True
-                        self.q.put(("state", (f"Идёт печать: {jobs[0]['pDocument']}"
-                                              + (f"  (+{len(jobs) - 1} в очереди)" if len(jobs) > 1 else ""), "busy")))
-                    elif self.printing:
-                        self.printing = False
-                        self.q.put(("state", (self.idle_text, getattr(self, "idle_kind", "ok"))))
-                except Exception as e:
-                    self.detail(f"очередь печати: {e}")
-            threading.Thread(target=check, daemon=True).start()
-        self.after(2000, self.watch_jobs)
+                    jobs += win32print.EnumJobs(h, 0, 10, 1)
+                finally:
+                    win32print.ClosePrinter(h)
+        except Exception as e:
+            self.detail(f"очередь печати: {e}")
+        if jobs:
+            docs = tuple(j["pDocument"] for j in jobs)
+            text = f"Идёт печать: {docs[0]}" + (f"  (+{len(docs) - 1} в очереди)" if len(docs) > 1 else "")
+            self.q.put(("live", (("print",) + docs, text, "busy")))
+            return
+        st = None
+        if self.p.brand == "Epson" and hasattr(self.p, "st2"):
+            import adjprog
+            import ewr
+            if ewr.busy() or adjprog.adjprog_running():
+                return  # EWR/AdjProg owns the printer right now — do not cut into its D4 session
+            try:
+                st = self.p.st2()
+            except Exception as e:
+                self.detail(f"статус принтера: {e}")
+        if not st:
+            self.q.put(("live", (None, None, None)))
+            return
+        err, state = st.get("error"), st.get("state", "")
+        if err:
+            self.q.put(("live", (("err", err), f"⚠ {err}", "error")))
+        elif state:
+            text, kind = self.st2_label(state)
+            self.q.put(("live", (("st", state), text, kind)))
+        else:
+            self.q.put(("live", (None, None, None)))
 
     def pump(self):
         if not self.winfo_exists():
@@ -325,6 +379,14 @@ class Session(ttk.Frame):
                     text, k = msg
                     self.dot.configure(foreground=BANNER.get(k, BANNER["busy"]))
                     self.state_lbl.configure(text=text, foreground=BANNER["error"] if k == "error" else "")
+                elif kind == "live":
+                    sig, text, k = msg
+                    if sig and sig != self._live and text is not None:
+                        was, self._live = self._live, sig
+                        self.printing = sig[0] == "print"
+                        self.set_state(text, k)
+                        if k != "ok" or was is not None:
+                            self.say(f"Статус: {text}")
                 elif kind == "facts":
                     self.facts.configure(text=msg)
                 elif kind == "buttons":
@@ -391,7 +453,19 @@ class Session(ttk.Frame):
         self.do_status(quiet=True)
 
     def _pads(self):
+        """Waste-pad fill: EWR (direct, no windows) first, AdjProg only when EWR does not know the model."""
         import adjprog
+        import ewr
+        if self.p.brand == "Epson" and ewr.available():
+            try:
+                pads = ewr.read_pads(self.p.path, log=self.detail)
+                if pads:
+                    self.detail(f"EWR: памперс {pads}")
+                    return pads
+            except ewr.EwrError as e:
+                if not ewr.can_fallback(e):
+                    raise  # busy printer / no answer: do not start AdjProg windows over it
+                self.detail(f"EWR: {e} — читаю через AdjProg")
         return self.adj(adjprog.read_pampers, self.p.model, self.detail, port=self.p.port)
 
     @staticmethod
@@ -407,9 +481,69 @@ class Session(ttk.Frame):
         self.set_state(f"Памперс заполнен на {max(pcts):g} %" if pcts else "Памперс прочитан",
                        "warn" if pcts and max(pcts) >= 90 else "ok")
 
+    EWR_COUNTER_NAMES = {
+        "total_print_page_counter": "Напечатано страниц",
+        "total_print_pass_counter": "Проходов головы",
+        "total_print_page_counter_duplex": "Страниц с двух сторон",
+        "total_scan_counter": "Отсканировано страниц",
+        "total_scan_counter_adf": "Сканировано из автоподатчика",
+        "manual_cleaning_counter": "Прочисток вручную",
+        "timer_cleaning_counter": "Прочисток по таймеру",
+        "power_cleaning_counter": "Прокачек",
+        "ink_replacement_cleaning_counter": "Прочисток после замены чернил",
+        "maintenance_box_replacement_counter": "Замен бокса обслуживания",
+        "total_print_cd_r_counter": "Печать на CD/DVD",
+        "maintenance_required_level_main": "Порог основного памперса",
+        "maintenance_required_level_platen": "Порог памперса полей",
+    }
+
+    def _report_ewr(self, info, pads):
+        import adjprog
+        w = 27
+        serial = info.get("serial") or self.p.serial or "—"
+        lines = ["", f"══ Отчёт: {self.p.title()}   SN {serial} ══"]
+        for name, (points, pct) in zip(PAD_NAMES, pads):
+            lines.append(f"  {name:<{w}} {pct + ' %' if pct else '—'}  ({points} точек)")
+        if info.get("firmware"):
+            lines.append(f"  {'Прошивка':<{w}} {info['firmware']}")
+        for c in info.get("counters") or []:
+            if c.get("value") is None:
+                continue
+            lines.append(f"  {self.EWR_COUNTER_NAMES.get(c.get('key'), c.get('key')):<{w}} {c['value']}")
+        fatal = next((f for f in reversed(info.get("fatal_errors") or []) if (f.get("code") or 0)), None)
+        if fatal:
+            code = int(fatal["code"])
+            table = {}
+            try:
+                exe, _ = adjprog.find_exe(self.p.model)
+                if exe:
+                    table = errors.load_table(Path(exe).parent)
+            except Exception:
+                pass
+            decoded = errors.describe_fatal(f"{code:02X}H", table) if table else [f"код 0x{code:02X}"]
+            lines.append(f"  {'Последняя фатальная ошибка':<{w}} {decoded[0]}")
+            if len(decoded) > 1:
+                lines.append(f"  {'':<{w}} возможные причины:")
+                lines.extend(f"  {'':<{w}}  – {d.strip().lstrip('•').strip()}" for d in decoded[1:])
+        lines.append("")
+        self.block(lines)
+        self.set_state("Отчёт готов", "ok")
+
     def do_report(self):
         import adjprog
+        import ewr
         self.set_state("Готовлю отчёт…")
+        if self.p.brand == "Epson" and ewr.available():
+            try:
+                info = ewr.info(self.p.path, log=self.detail)
+                pads = ewr.read_pads(self.p.path, log=self.detail)
+            except ewr.EwrError as e:
+                if not ewr.can_fallback(e):
+                    raise
+                self.detail(f"EWR: {e} — отчёт через AdjProg")
+            else:
+                self._report_ewr(info, pads)
+                return
         pads = self._pads()
         info = self.adj(adjprog.read_info, self.p.model, self.detail, port=self.p.port)
         w = 27
@@ -436,9 +570,10 @@ class Session(ttk.Frame):
     def do_status(self, quiet=False):
         """Ask the printer what it is doing (button «Статус»; quietly once on connect)."""
         import adjprog
-        if adjprog.adjprog_running():
+        import ewr
+        if adjprog.adjprog_running() or ewr.busy():
             if not quiet:
-                self.say("Статус: принтер сейчас занят Adjustment program — спросите чуть позже")
+                self.say("Статус: принтер сейчас занят (EWR или Adjustment program) — спросите чуть позже")
             return
         if not quiet:
             self.set_state("Спрашиваю статус…")
@@ -454,10 +589,16 @@ class Session(ttk.Frame):
             (self.say if bad or not quiet else self.detail)(f"Статус: {t}")
         if bad:
             self.set_state("⚠ Принтер сообщает: " + "; ".join(bad), "warn" if only_warn else "error")
+        elif state:
+            text, k = self.st2_label(state)
+            if quiet and state == "готов":
+                return
+            self._live = ("st", state)  # the live poller will not announce the same state again
+            self.set_state(text, k)
+            if quiet:
+                self.say(f"Статус: {text}")
         elif quiet:
             return
-        elif state:
-            self.set_state(f"Принтер: {state}", "ok" if state == "готов" else "busy")
         else:
             sp = drivers.spooler_status(self.p.port) if self.p.port else None
             if sp:
@@ -483,11 +624,36 @@ class Session(ttk.Frame):
         self.say(f"Протяжка листа отправлена ({q[0][0]})")
         self.set_state("Лист протянут", "ok")
 
+    def _clean_done(self, level, name):
+        self.cleanings += 1
+        if level != self.p.flush_level:  # suggest the next stronger cleaning for the next round
+            self.q.put(("level", min(level + 1, len(self.level["values"]) - 1)))
+        self.say(f"{name}: готово")
+        self.set_state(f"{name}: готово — напечатайте тест дюз", "ok")
+
     def do_clean(self, level):
         name = self.p.clean_levels[level]
         self.say(f"Запускаю: {name}")
         self.set_state(f"{name}…")
         import adjprog
+        import ewr
+        if self.p.brand == "Epson" and ewr.available():
+            try:
+                info = ewr.clean(self.p.path, level, log=self.detail)
+                self.detail(f"EWR: {name}: {info.get('phase')}, {info.get('seconds')} с, "
+                            f"памперс до {info.get('pads_before')} после {info.get('pads_after')}")
+                self._clean_done(level, name)
+                return
+            except ewr.StillRunning as e:
+                self.detail(str(e))
+                self.cleanings += 1
+                self.say(f"{name}: команда отправлена, принтер ещё работает")
+                self.set_state(f"Идёт: {name.lower()}…", "busy")
+                return
+            except ewr.EwrError as e:
+                if not ewr.can_fallback(e):
+                    raise
+                self.detail(f"EWR: {e} — делаю через AdjProg")
         wait = CONFIG.get("cleaning_wait_seconds", {}).get(self.p.brand, 90)
         try:
             res = self.adj(self.p.clean, level, self.detail)
@@ -500,16 +666,33 @@ class Session(ttk.Frame):
         self.cleanings += 1
         self.set_state(f"Идёт: {name.lower()}…")
         time.sleep(wait)
-        if level != self.p.flush_level:  # suggest the next stronger cleaning for the next round
-            self.q.put(("level", min(level + 1, len(self.level["values"]) - 1)))
-        self.say(f"{name}: готово")
-        self.set_state(f"{name}: готово — напечатайте тест дюз", "ok")
+        self._clean_done(level, name)
 
     def do_reset(self):
         import adjprog
+        import ewr
         self.set_state("Сбрасываю памперс…")
-        before = self.adj(adjprog.reset_pampers, self.p.model, self.detail, port=self.p.port)
-        self.say(f"Памперс сброшен (было: {self._pad_text(before)}). Выключите и включите принтер.")
+        if self.p.brand == "Epson" and ewr.available():
+            try:
+                before, after, info = ewr.reset_pampers(self.p.path, log=self.detail)
+                parts = []
+                if before:
+                    parts.append(f"было: {self._pad_text(before)}")
+                if after:
+                    parts.append(f"стало: {self._pad_text(after)}")
+                detail = f" ({'; '.join(parts)})" if parts else ""
+                w = info.get("writes") or {}
+                self.say(f"Памперс сброшен через EWR{detail} — запись {w.get('verified')}/{w.get('total')} "
+                         "подтверждена контрольным чтением. Выключите и включите принтер.")
+                self.set_state("✔ Памперс сброшен — выключите и включите принтер", "ok")
+                return
+            except ewr.EwrError as e:
+                if not ewr.can_fallback(e):
+                    raise  # blocked / write failed / no answer: show the error, never retry via AdjProg
+                self.detail(f"EWR: {e} — сбрасываю через AdjProg")
+        before, after = self.adj(adjprog.reset_pampers, self.p.model, self.detail, port=self.p.port)
+        self.say(f"Памперс сброшен (было: {self._pad_text(before)}; стало: {self._pad_text(after)}). "
+                 "Выключите и включите принтер.")
         self.set_state("✔ Памперс сброшен — выключите и включите принтер", "ok")
 
 
@@ -517,6 +700,10 @@ class App:
     """One main window: printer picker + «Обновить список принтеров» on top, the selected printer's panel below."""
 
     def __init__(self):
+        try:  # own taskbar identity: Windows shows our logo instead of python.exe's when run from source
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PrinterAuto")
+        except Exception:
+            pass
         self.root = tk.Tk()
         apply_theme(self.root)
         self.root.title("PrinterAuto")
@@ -547,7 +734,32 @@ class App:
         self.seen = {}
         self.new = queue.Queue()
         threading.Thread(target=self.watch, daemon=True).start()
+        threading.Thread(target=self.ewr_updates, daemon=True).start()
         self.root.after(300, self.check_new)
+
+    def ewr_updates(self):
+        """In the background: once a day pick up a fresh EWR printer database (database.json) from the EWR
+        repository — the same file EWR's own updater downloads. Errors never touch the working copy."""
+        import ewr
+        delay = 5
+        while True:
+            time.sleep(delay)
+            delay = 6 * 3600  # re-check a long-running window now and then
+            if not CONFIG.get("ewr_auto_update", True):
+                continue
+            if not ewr.available():
+                continue
+            try:
+                hours = max(1.0, float(CONFIG.get("ewr_update_hours", 24)))
+                state, text = ewr.update_database(min_interval=hours * 3600)
+            except Exception as e:
+                file_log(f"EWR: ошибка проверки обновления базы: {e}")
+                continue
+            if state == "updated":
+                file_log("EWR: " + text)
+                self.new.put(("note", text))
+            elif state == "failed":
+                file_log("EWR: " + text)
 
     # ---- picker / panels
     def show(self, path):
@@ -732,6 +944,8 @@ class App:
                 self.gone(arg)
             elif kind == "count":
                 self.status.configure(text="" if arg else "ничего не найдено")
+            elif kind == "note":
+                self.status.configure(text=arg)
         self.root.after(500, self.check_new)
 
 
@@ -751,6 +965,17 @@ def selftest():
         lines.append(f"ok    AdjProg: {len(idx)} программ, модели: {', '.join(models)}")
     except Exception as e:
         lines.append(f"FAIL  AdjProg index: {e}")
+    try:
+        import ewr
+        if ewr.available():
+            db = ewr.database_path() or ewr.DATABASE
+            meta = ewr.local_database_info(db) or {}
+            lines.append(f"ok    EWR: {ewr.EXE} + database.json ({db}, {db.stat().st_size // 1024} КБ, "
+                         f"моделей {meta.get('models', '?')}, схема {meta.get('schema', '?')})")
+        else:
+            lines.append(f"WARN  EWR: нет ewr\\ewr.exe или database.json в {ewr.EWR_DIR}")
+    except Exception as e:
+        lines.append(f"FAIL  EWR: {e}")
     try:
         lines.append(f"ok    USB-принтеры: {[p.get('MDL') for p in usbio.list_printers()]}")
     except Exception as e:

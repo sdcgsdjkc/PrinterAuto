@@ -85,15 +85,25 @@ class Epson(Printer):
         import adjprog
         return adjprog.ink_charge_cleaning(self.model, level, status, port=self.port)
 
-    def status(self):
-        """State + error from the '@BDC ST2' block the printer pushes over USB."""
+    def st2(self):
+        """Live status {'state': .., 'error': ..} from the '@BDC ST2' block, or None.
+        The D4 query (EPSON-CTRL 'st' command) takes ~30 ms on a healthy USB printer; the short raw read
+        is only a fallback for devices that push status blocks on their own."""
         import errors
-        try:  # ask the printer over D4 (EPSON-CTRL channel, 'st' command)
-            st = errors.parse_st2(usbio.d4_query(self.path, "EPSON-CTRL", b"st\x01\x00\x01"))
+        try:
+            st = errors.parse_st2(usbio.d4_query(self.path, "EPSON-CTRL", b"st\x01\x00\x01", timeout=1.0))
         except Exception:
             st = None
-        if not st:  # some printers push status blocks on their own
-            st = errors.parse_st2(usbio.read_raw(self.path, 2, done=lambda d: errors.parse_st2(d) is not None))
+        if not st and not usbio.d4_busy():  # do not touch the raw channel while EWR is talking to the printer
+            try:
+                st = errors.parse_st2(usbio.read_raw(self.path, 0.4,
+                                                      done=lambda d: errors.parse_st2(d) is not None))
+            except Exception:
+                st = None
+        return st
+
+    def status(self):
+        st = self.st2()
         if not st:
             return []
         res = [("Info", f"состояние: {st.get('state', '?')}")]
