@@ -1,14 +1,9 @@
 # environment / build
 venv/
-epc/
 build/
 dist/
 __pycache__/
 *.spec
-
-# Adjustment programs are third-party Epson software — never publish them
-adjprog/
-adjprog_index.json
 
 # EWR runtime files (bundled ewr.exe / database.json / LICENSE stay in the repo)
 ewr/backups/
@@ -16,7 +11,6 @@ ewr/database.json.*
 ewr/database.update.json*
 
 # machine-local state
-adjprog_compat.json
 *.log
 *.reg
 last_*.txt

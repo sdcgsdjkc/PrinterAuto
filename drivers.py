@@ -22,6 +22,8 @@ def ps(cmd):
                         "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + cmd],
                        capture_output=True, text=True, encoding="utf-8", errors="replace",
                        creationflags=subprocess.CREATE_NO_WINDOW)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip() or f"PowerShell: код {r.returncode}")
     return r.stdout.strip()
 
 
@@ -39,29 +41,6 @@ def port_of(interface_path):
             return f"{base}{num:03d}"
     except OSError:
         return None
-
-
-def port_number(port):
-    m = re.fullmatch(r"USB(\d+)", port or "", re.I)
-    return int(m.group(1)) if m else 0
-
-
-def renumber_port(interface_path, status=print, timeout=120):
-    """Re-detect the printer on the lowest free USBnnn port: old AdjProg builds fail with Communication error
-    20000010 on high port numbers. Its queue and devnodes are removed as SYSTEM (renumber_port.ps1); Windows
-    recreates the queue with the installed driver. Needs admin rights. -> new port name."""
-    old = port_of(interface_path)
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _iface_key(interface_path)) as k:
-        instance = winreg.QueryValueEx(k, "DeviceInstance")[0]
-    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / "run_renumber.ps1"),
-                    "-Instance", instance], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    end = time.time() + timeout
-    while time.time() < end:
-        new = port_of(interface_path)
-        if new and new != old and queues_on(new):
-            return new
-        time.sleep(3)
-    raise TimeoutError(f"порт не сменился (был {old}, сейчас {port_of(interface_path)}), см. renumber_port.log")
 
 
 def _q(s):
@@ -87,22 +66,23 @@ def hardware_ids(port):
 
 CLEANUP_SCRIPT = r"""
 $brands = '%s'
+$ErrorActionPreference = 'Stop'
 $present = Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'USBPRINT\*' |
     ForEach-Object { if ($_.InstanceId -match '(USB\d{3})$') { $Matches[1] } }
 Get-Printer | Where-Object { $_.Name -match "^($brands)" -and $_.PortName -match '^USB\d{3}$' -and $present -notcontains $_.PortName } |
     ForEach-Object { Remove-Printer -Name $_.Name; 'QUEUE ' + $_.Name }
 Get-PnpDevice | Where-Object { $_.InstanceId -match "^USBPRINT\\($brands)" -and $_.Status -eq 'Unknown' } |
-    ForEach-Object { pnputil /remove-device "$($_.InstanceId)" | Out-Null; 'DEVICE ' + $_.FriendlyName }
+    ForEach-Object { pnputil /remove-device "$($_.InstanceId)" | Out-Null; if ($LASTEXITCODE) { throw "pnputil: $LASTEXITCODE" }; 'DEVICE ' + $_.FriendlyName }
 """
 
 
 def cleanup_stale_queues(brands):
     """Delete queues + ghost devices of disconnected printers of these brands, so Windows doesn't pile up
-    '(копия N)' queues on dead ports (AdjProg 'Auto selection' then hits a dead port -> Communication error).
+    '(копия N)' queues on dead ports.
     Drivers stay installed; Windows recreates the queue on the right port at next plug-in."""
     if not brands:
         return []
-    out = ps(CLEANUP_SCRIPT % "|".join(re.escape(b) for b in brands))
+    out = ps(CLEANUP_SCRIPT % _q("|".join(re.escape(b) for b in brands)))
     return [l for l in out.splitlines() if l.startswith(("QUEUE ", "DEVICE "))]
 
 
@@ -197,14 +177,26 @@ def windows_update_install(hwids, status=print):
     return "RESULT 2" in out or "RESULT 3" in out  # orcSucceeded / orcSucceededWithErrors
 
 
+def verify_driver(port):
+    for attempt in range(6):
+        if not needs_driver(port)[0]:
+            return
+        if attempt < 5:
+            time.sleep(1)
+    raise RuntimeError(f"На порту {port} не появилась очередь с драйвером производителя")
+
+
 def install_driver(mfg, model, port, status=print):
     """Find, download and install a driver for the printer on `port`. Needs admin rights."""
     hwids = hardware_ids(port)
     if windows_update_install(hwids, status):
         subprocess.run(["pnputil", "/scan-devices"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        verify_driver(port)
         return "драйвер установлен через Windows Update"
     core = [h.split("\\", 1)[-1].upper() for h in hwids if h.upper().startswith("USBPRINT\\")]
     model_q = re.sub(r"\bseries\b", "", model, flags=re.I).strip()
+    if not model_q:
+        raise ValueError("Не определена модель принтера")
     for query in (f"{mfg} {model_q}", model_q):
         rows = [r for r in catalog_search(query) if "Printers" in r["klass"] or "Printer" in r["title"]]
         rows.sort(key=lambda r: ("Windows 10" in r["products"] or "Windows 11" in r["products"], r["date"]),
@@ -249,5 +241,6 @@ def install_driver(mfg, model, port, status=print):
                 ps(f"Set-Printer -Name '{_q(name)}' -DriverName '{_q(drv)}'")
         elif drv and not q:
             ps(f"Add-Printer -Name '{_q(drv)}' -DriverName '{_q(drv)}' -PortName '{_q(port)}'")
+        verify_driver(port)
         return f"драйвер установлен ({row['title']})"
     raise LookupError("не удалось установить драйвер ни из одного пакета")

@@ -1,4 +1,4 @@
-"""EWR (Epson Waste Reset): direct Epson service over USB without AdjProg windows.
+"""EWR (Epson Waste Reset): direct Epson service over USB.
 
 Wrapper around ewr.exe 1.6.2 (Apache 2.0, https://github.com/RxNaison/Epson-Waste-Reset) from the ewr/ folder
 next to the program. It reads waste-pad counters, resets them (EWR makes a backup, writes and verifies by
@@ -39,7 +39,6 @@ _RUN_LOCK = threading.Lock()  # one EWR subprocess at a time (it takes a printer
 _UPDATE_LOCK = threading.Lock()  # one database update attempt at a time
 _ACTIVE = 0
 _ACTIVE_LOCK = threading.Lock()
-_IFACE = {"key": None, "map": {}}  # EWR --list index per USB path, filled only when several Epsons are present
 
 
 def available():
@@ -64,7 +63,7 @@ class EwrError(RuntimeError):
 
 
 class NotSupported(EwrError):
-    """EWR does not know this model or cannot do this here — the caller may fall back to AdjProg."""
+    """EWR does not know this model or cannot do this here."""
 
 
 class Blocked(EwrError):
@@ -77,17 +76,6 @@ class StillRunning(EwrError):
 
 UNSUPPORTED = {"not_supported", "model_required", "model_unknown", "model_ambiguous", "model_mismatch",
                "database", "bad_usage"}
-
-FALLBACK_CODES = {"device_not_found", "interface_not_found"}
-
-
-def can_fallback(err):
-    """True when the case is one AdjProg may still handle: model outside EWR's database, EWR files missing,
-    or EWR could not find the printer. Never for a gate, a busy printer or a failed write."""
-    if isinstance(err, NotSupported):
-        return True
-    return getattr(err, "code", None) in FALLBACK_CODES
-
 
 BLOCKER_RU = {
     "PRINTER BUSY": "принтер занят (идёт прочистка или печать)",
@@ -231,24 +219,19 @@ def _iface_key(path):
 def _iface_args(path):
     """['--interface', 'N'] when several Epson printers are connected: EWR's --list index of our USB path.
     With a single Epson no --list is needed — EWR finds it itself (and --list also scans the network)."""
-    try:
-        epsons = [p for p in usbio.list_printers() if (p.get("vid") or "").upper() == "04B8"]
-    except Exception:
-        epsons = []
-    if len(epsons) <= 1:
+    devices = [_iface_key(p) for p in usbio.interface_paths(usbio.GUID_USBPRINT)
+               if usbio.vid_pid(p)[0] == "04B8"]
+    key = _iface_key(path)
+    if key not in devices:
+        raise EwrError("Выбранный Epson не подключён", "device_not_found")
+    if len(devices) == 1:
         return []
-    key = tuple(sorted(_iface_key(p["path"]) for p in epsons))
-    if _IFACE["key"] != key:
-        try:
-            result, events = _run(["--list"], 20.0)
-            data = _check(result, events)
-            ifaces = data.get("interfaces") or []
-        except Exception:
-            return []
-        _IFACE["key"] = key
-        _IFACE["map"] = {_iface_key(i.get("path")): i.get("index") for i in ifaces if i.get("index")}
-    idx = _IFACE["map"].get(_iface_key(path))
-    return ["--interface", str(idx)] if idx else []
+    result, events = _run(["--list"], 20.0)
+    entries = _check(result, events).get("interfaces") or []
+    matches = [i.get("index") for i in entries if _iface_key(i.get("path")) == key]
+    if len(matches) != 1 or matches[0] is None:
+        raise EwrError("EWR не определил USB-интерфейс выбранного принтера", "interface_not_found")
+    return ["--interface", str(matches[0])]
 
 
 def _read_retry(fn, log=None):
@@ -296,7 +279,7 @@ def _pads_list(data):
 
 
 def read_pads(path, timeout=25.0, log=None):
-    """Waste-pad fill -> [(points, percent or None), ...], like adjprog.read_pampers()."""
+    """Waste-pad fill -> [(points, percent or None), ...]."""
     data = status(path, timeout, log)
     pads = _pads_list(data)
     total = data.get("pads_total")
@@ -314,13 +297,12 @@ def reset_pampers(path, log=None, timeout=150.0):
     EWR makes a backup, writes and reads back to verify; raises NotSupported if the model is not in its
     database, Blocked if a safety gate stopped it (nothing written), EwrError on any other failure."""
     log = log or (lambda m: None)
-    iface = _iface_args(path)
     before = []
     try:
         before = read_pads(path, timeout=25.0, log=log)
     except EwrError as e:  # unreadable counters do not stop the reset itself — the preflight decides
         log(f"EWR: до сброса памперс не прочитался: {e} ({e.code})")
-    result, events = _run(["--yes", *iface], timeout, log)
+    result, events = _run(["--yes", *_iface_args(path)], timeout, log)
     data = _check(result, events)
     writes = data.get("writes") or {}
     ver = data.get("verification") or {}

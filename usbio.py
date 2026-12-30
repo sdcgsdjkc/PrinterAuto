@@ -63,7 +63,7 @@ def interface_paths(guid_str):
     guid = GUID.from_str(guid_str)
     h = setupapi.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x02 | 0x10)  # PRESENT | DEVICEINTERFACE
     if not h or h == INVALID_HANDLE:
-        return []
+        raise ctypes.WinError(ctypes.get_last_error())
     paths = []
     try:
         i = 0
@@ -71,14 +71,21 @@ def interface_paths(guid_str):
             data = SP_DEVICE_INTERFACE_DATA()
             data.cbSize = ctypes.sizeof(data)
             if not setupapi.SetupDiEnumDeviceInterfaces(h, None, ctypes.byref(guid), i, ctypes.byref(data)):
+                error = ctypes.get_last_error()
+                if error != 259:  # ERROR_NO_MORE_ITEMS
+                    raise ctypes.WinError(error)
                 break
             i += 1
             need = wt.DWORD()
             setupapi.SetupDiGetDeviceInterfaceDetailW(h, ctypes.byref(data), None, 0, ctypes.byref(need), None)
+            if not need.value:
+                raise ctypes.WinError(ctypes.get_last_error())
             buf = ctypes.create_string_buffer(need.value)
             ctypes.c_uint32.from_buffer(buf).value = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
             if setupapi.SetupDiGetDeviceInterfaceDetailW(h, ctypes.byref(data), buf, need, None, None):
                 paths.append(ctypes.wstring_at(ctypes.addressof(buf) + 4))
+            else:
+                raise ctypes.WinError(ctypes.get_last_error())
     finally:
         setupapi.SetupDiDestroyDeviceInfoList(h)
     return paths
@@ -384,7 +391,7 @@ def vid_pid(path):
     return (m.group(1).upper(), m.group(2).upper()) if m else (None, None)
 
 
-def list_printers():
+def list_printers(previous=None):
     """[{path, vid, pid, id1284, MFG, MDL, SN, ...}] for every connected USB printer."""
     res = []
     for p in interface_paths(GUID_USBPRINT):
@@ -392,6 +399,8 @@ def list_printers():
         try:
             raw = get_1284(p)
         except OSError:
+            if previous and p in previous:
+                res.append(previous[p])
             continue
         d = parse_1284(raw)
         d.update(path=p, vid=vid, pid=pid, id1284=raw)

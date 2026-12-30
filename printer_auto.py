@@ -1,5 +1,4 @@
-"""PrinterAuto (Владислав Артемьев): when an inkjet is plugged in via USB — install the driver if missing, print a nozzle check,
-then (on the technician's verdict) clean / flush and finally reset the waste ink counter (Epson)."""
+"""PrinterAuto — печать и обслуживание USB-принтеров."""
 import ctypes
 import json
 import queue
@@ -9,10 +8,10 @@ import time
 import tkinter as tk
 import traceback
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk, scrolledtext
+from tkinter import ttk, scrolledtext
 
 import drivers
-import errors
+import ewr
 import usbio
 import vendors
 
@@ -21,22 +20,8 @@ AUTHOR = "Разработчик: Владислав Артемьев"
 CONFIG = json.loads((HERE / "config.json").read_text(encoding="utf-8"))
 LOG_FILE = HERE / "printer_auto.log"
 PAD_NAMES = ("Памперс основной", "Памперс платена (поля)", "Памперс 3")
-INFO_NAMES = {
-    "ROM Version": "Прошивка",
-    "1st TI received time": "Первое включение",
-    "Manual cleaning counter": "Прочисток вручную",
-    "Timer cleaning counter": "Прочисток по таймеру",
-    "Power ink flushing counter": "Прокачек",
-    "Print pass counter": "Проходов головы",
-    "Print page counter": "Напечатано страниц",
-    "CD-R print counter": "Печать на CD/DVD",
-    "Printer fatal error code": "Код фатальной ошибки",
-}
 BANNER = {"ok": "#2e7d32", "busy": "#1565c0", "error": "#c62828", "warn": "#ef6c00"}  # status dot colours
 OPEN = {}  # interface path -> open Session
-RENUMBERING = set()  # interface paths being moved to a new USB port; their unplug/replug is not a new printer
-
-
 _log_lock = threading.Lock()
 
 
@@ -71,17 +56,24 @@ def apply_theme(root):
     root.configure(bg=BG)
 
 
+def configure_taskbar():
+    # Give pythonw launches their own Windows taskbar group before Tk creates any HWND.
+    set_id = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+    set_id.argtypes = [ctypes.c_wchar_p]
+    set_id.restype = ctypes.c_long
+    result = set_id("VladislavArtemyev.PrinterAuto.Desktop")
+    if result:
+        file_log(f"AppUserModelID: {result:#x}")
+
+
 def set_icon(win):
-    """Logo for the title bar, Alt+Tab and the taskbar button (default=True: dialogs inherit it too)."""
-    places = [HERE / "printerauto.ico", Path(getattr(sys, "_MEIPASS", HERE)) / "printerauto.ico"]
-    ico = next((p for p in places if p.exists()), places[0])
     try:
-        win.iconbitmap(default=str(ico))
-    except tk.TclError:
-        try:
-            win.iconbitmap(str(ico))
-        except tk.TclError:
-            pass
+        icon = str(HERE / "printerauto.ico")
+        if isinstance(win, tk.Tk):
+            win.iconbitmap(default=icon)
+        win.iconbitmap(icon)
+    except tk.TclError as exc:
+        file_log(f"Иконка окна: {exc}")
 
 
 class Session(ttk.Frame):
@@ -107,8 +99,8 @@ class Session(ttk.Frame):
         self.state_lbl.pack(side="left", padx=(4, 0))
         self.idle_text = "Готов к работе"
         self.printing = False
-        self._live = None  # last live-status signature shown (see _check_state)
-        self._polling = False  # only one live-status thread at a time
+        self._live = None
+        self._polling = False
         ttk.Label(self, text=AUTHOR, foreground="#888").pack(side="bottom", anchor="e", padx=12, pady=(0, 6))
 
         body = ttk.Frame(self)
@@ -117,7 +109,7 @@ class Session(ttk.Frame):
         side.pack(side="left", fill="y", padx=(0, 10))
         self.log = scrolledtext.ScrolledText(body, height=16, font=("Consolas", 10), state="disabled", wrap="word")
         self.log.pack(side="left", fill="both", expand=True)
-        self.details = []  # everything, incl. AdjProg step-by-step — shown only in the «Логи» window
+        self.details = []  # everything, incl. EWR step-by-step — shown only in the «Логи» window
         self.details_box = None
 
         # PrintHelp-style action column
@@ -131,23 +123,28 @@ class Session(ttk.Frame):
         def section(text):
             ttk.Label(side, text=text, foreground="#666").pack(anchor="w", pady=(10, 0))
 
-        section("Тесты")
-        button("Печать теста дюз", self.do_nozzle)
-        button("Протяжка листа", self.do_feed)
-        section("Обслуживание")
-        levels = printer.clean_levels[:printer.flush_level] if printer.flush_level else printer.clean_levels
-        self.level = ttk.Combobox(side, values=levels, state="readonly")
-        self.level.current(0)
-        self.level.pack(fill="x", pady=2)
-        b = ttk.Button(side, text="Прочистка", command=lambda: self.run(self.do_clean, self.level.current()))
-        b.pack(fill="x", pady=2)
-        self.buttons.append(b)
-        if printer.flush_level is not None:
-            button("Прокачка", self.do_clean, printer.flush_level)
-        if printer.has_pampers:
-            section("Памперс")
-            button("Заполненность памперса", self.do_pampers)
-            button("Сбросить памперс", self.do_reset)
+        if isinstance(printer, vendors.Laser):
+            section("Лазерная печать · A4")
+            button("Образец печати A4", self.do_laser)
+        else:
+            section("Тесты")
+            button("Печать теста дюз", self.do_nozzle)
+            button("Образец печати A4", self.do_inkjet)
+            button("Протяжка листа", self.do_feed)
+            section("Обслуживание")
+            levels = printer.clean_levels[:printer.flush_level] if printer.flush_level else printer.clean_levels
+            self.level = ttk.Combobox(side, values=levels, state="readonly")
+            self.level.current(0)
+            self.level.pack(fill="x", pady=2)
+            b = ttk.Button(side, text="Прочистка", command=lambda: self.run(self.do_clean, self.level.current()))
+            b.pack(fill="x", pady=2)
+            self.buttons.append(b)
+            if printer.flush_level is not None:
+                button("Прокачка", self.do_clean, printer.flush_level)
+            if printer.has_pampers:
+                section("Памперс")
+                button("Заполненность памперса", self.do_pampers)
+                button("Сбросить памперс", self.do_reset)
         section("Принтер")
         button("Статус", self.do_status)
         if printer.has_pampers:
@@ -164,85 +161,6 @@ class Session(ttk.Frame):
             return
         OPEN.pop(self.p.path, None)
 
-    def ask_main(self, fn):
-        """Run fn (a dialog) on the Tk thread and wait for its result from a worker thread."""
-        done, box = threading.Event(), {}
-
-        def call():
-            try:
-                box["v"] = fn()
-            finally:
-                done.set()
-        self.q.put(("call", call))  # Tk may only be touched from its own thread — pump() runs it there
-        done.wait()
-        return box.get("v")
-
-    def adj(self, fn, *a, **kw):
-        """Call an AdjProg flow; if there is no AdjProg for this model, let the technician pick one (it is then
-        stored inside PrinterAuto), try it, and remember the model pair only if the operation succeeds."""
-        import adjprog
-        try:
-            return fn(*a, **kw)
-        except adjprog.NoAdjProg as e:
-            self.say(f"{e} — выберите файл AdjProg (.exe или архив), он сохранится в программе")
-            path = self.ask_main(lambda: filedialog.askopenfilename(
-                parent=self, title=f"Adjustment program для {self.p.model}",
-                filetypes=[("AdjProg", "*.exe *.zip *.rar *.7z"), ("Все файлы", "*.*")]))
-            if not path:
-                raise RuntimeError("AdjProg не выбран")
-            try:
-                adjprog.import_adjprog(path, self.p.model, self.detail)
-            except adjprog.UnsupportedModel as e:
-                if not e.supported:
-                    raise
-                self.say(f"В выбранной программе нет {self.p.model} — она для {', '.join(e.supported)}")
-                chosen = self._pick_adjprog_model(e.supported)
-                if not chosen:
-                    raise RuntimeError("AdjProg не выбран")
-                self.say(f"Пробую {chosen} для {self.p.model} — совместимость запомню только при успехе")
-                adjprog.begin_trial(self.p.model, chosen)
-                try:
-                    res = fn(*a, **kw)
-                except BaseException as err:
-                    adjprog.end_trial(self.p.model, ok=False)
-                    self.say(f"С {chosen} не получилось ({err}) — совместимость не запоминаю")
-                    raise
-                adjprog.end_trial(self.p.model, ok=True)
-                self.say(f"Сработало: {self.p.model} обслуживается программой для {chosen}")
-                return res
-            self.say(f"AdjProg для {self.p.model} сохранён в программе")
-            return fn(*a, **kw)
-
-    def _pick_adjprog_model(self, models):
-        """Dialog (on the Tk thread): which AdjProg model to use for this printer. -> model or None."""
-        def dialog():
-            win = tk.Toplevel(self)
-            win.title("Совместимость Adjustment program")
-            win.transient(self.winfo_toplevel())
-            win.resizable(False, False)
-            ttk.Label(win, text=f"В выбранной Adjustment program нет модели {self.p.model}.\nОна поддерживает:",
-                      justify="left").pack(anchor="w", padx=12, pady=(12, 4))
-            ttk.Label(win, foreground="#888", justify="left",
-                      text="Программа попробует её и запомнит совместимость только при успехе."
-                      ).pack(anchor="w", padx=12)
-            var = tk.StringVar(value=models[0])
-            ttk.Combobox(win, values=models, textvariable=var, state="readonly", width=36).pack(fill="x", padx=12, pady=4)
-            res = {}
-
-            def ok():
-                res["v"] = var.get()
-                win.destroy()
-
-            row = ttk.Frame(win)
-            row.pack(fill="x", padx=12, pady=(4, 12))
-            ttk.Button(row, text="Использовать", command=ok).pack(side="right")
-            ttk.Button(row, text="Отмена", command=win.destroy).pack(side="right", padx=(0, 6))
-            win.grab_set()
-            win.focus_force()
-            self.wait_window(win)
-            return res.get("v")
-        return self.ask_main(dialog)
-
     def say(self, msg):
         """Main window: short, for the technician."""
         self.detail(msg)
@@ -255,7 +173,7 @@ class Session(ttk.Frame):
         self.q.put(("log", "\n".join(lines)))
 
     def detail(self, msg):
-        """Only the «Логи» window + log file: AdjProg steps, ports, downloads."""
+        """Only the «Логи» window + log file: EWR steps, ports, downloads."""
         file_log(f"[{self.p.title()} {self.p.serial}] {msg}")
         self.q.put(("detail", time.strftime("%H:%M:%S  ") + msg))
 
@@ -297,11 +215,10 @@ class Session(ttk.Frame):
     def watch_state(self):
         """Every 1.5 s: the Windows print queue + the printer's own live status (@BDC ST2 over D4, ~30 ms,
         the same direct channel PrintHelp uses). Makes «Идёт печать» / «Идёт прочистка» appear immediately.
-        Paused while EWR/AdjProg works with the printer: our D4 query would cut into its session."""
+        Paused while EWR works with the printer: our D4 query would cut into its session."""
         if not self.winfo_exists():
             return
         if not self.busy and not self._polling and self.p.port:
-            import ewr
             if not ewr.busy():
                 self._polling = True
                 threading.Thread(target=self._poll_thread, daemon=True).start()
@@ -332,10 +249,8 @@ class Session(ttk.Frame):
             return
         st = None
         if self.p.brand == "Epson" and hasattr(self.p, "st2"):
-            import adjprog
-            import ewr
-            if ewr.busy() or adjprog.adjprog_running():
-                return  # EWR/AdjProg owns the printer right now — do not cut into its D4 session
+            if ewr.busy():
+                return  # EWR owns the printer right now — do not cut into its D4 session
             try:
                 st = self.p.st2()
             except Exception as e:
@@ -358,9 +273,7 @@ class Session(ttk.Frame):
         try:
             while True:
                 kind, msg = self.q.get_nowait()
-                if kind == "call":
-                    msg()
-                elif kind == "level":
+                if kind == "level":
                     self.level.current(msg)
                 elif kind == "log":
                     self.log.configure(state="normal")
@@ -420,18 +333,15 @@ class Session(ttk.Frame):
         self.say(f"Подключён {self.p.title()}")
         self.detail(f"{self.p.brand}, VID/PID {self.p.info['vid']}/{self.p.info['pid']}, {self.p.path}")
         port = drivers.port_of(self.p.path)
-        if self.p.brand == "Epson" and drivers.port_number(port) > CONFIG.get("epson_max_port", 20):
-            self.say(f"Порт {port} слишком большой для Adjustment program — переназначаю (около минуты)…")
-            self.set_state("Меняю USB-порт…")
-            RENUMBERING.add(self.p.path)
-            try:
-                port = drivers.renumber_port(self.p.path, self.detail)
-                self.say(f"Принтер теперь на порту {port}")
-            except Exception as e:
-                self.say(f"Порт сменить не удалось: {e}")
-                port = drivers.port_of(self.p.path)
-            finally:
-                RENUMBERING.discard(self.p.path)
+        if isinstance(self.p, vendors.Laser):
+            self.p.port = port
+            self.facts_text = f"Порт: {port or 'USB'}    Язык: {self.p.info.get('CMD') or 'не указан'}"
+            self.q.put(("facts", self.facts_text))
+            self.say("Тест A4: плотность тонера, заливка, линии и текст.")
+            self.say("Прямая печать USB · " + self.p.protocol if self.p.protocol else
+                     "Для этой модели нужна готовая очередь Windows. Автоустановка отключена.")
+            self.set_state("Выберите тестовую печать", "ok")
+            return
         self.p.port = port
         self.set_state("Проверяю драйвер…")
         if port:
@@ -446,27 +356,11 @@ class Session(ttk.Frame):
             else:
                 self.detail(f"порт {port}, очереди: {q}")
                 self.q.put(("facts", f"Серийный номер: {self.p.serial or '—'}    Порт: {port}    Драйвер: {q[0][1]}"))
-                if self.p.brand == "Epson" and all("class driver" in d.lower() for _, d in q):
-                    self.say("⚠ Стоит общий драйвер Microsoft — Adjustment program с ним не работает, "
-                             "поставьте родной драйвер Epson")
         self.set_state("Готов к работе", "ok")
         self.do_status(quiet=True)
 
     def _pads(self):
-        """Waste-pad fill: EWR (direct, no windows) first, AdjProg only when EWR does not know the model."""
-        import adjprog
-        import ewr
-        if self.p.brand == "Epson" and ewr.available():
-            try:
-                pads = ewr.read_pads(self.p.path, log=self.detail)
-                if pads:
-                    self.detail(f"EWR: памперс {pads}")
-                    return pads
-            except ewr.EwrError as e:
-                if not ewr.can_fallback(e):
-                    raise  # busy printer / no answer: do not start AdjProg windows over it
-                self.detail(f"EWR: {e} — читаю через AdjProg")
-        return self.adj(adjprog.read_pampers, self.p.model, self.detail, port=self.p.port)
+        return ewr.read_pads(self.p.path, log=self.detail)
 
     @staticmethod
     def _pad_text(pads):
@@ -498,7 +392,6 @@ class Session(ttk.Frame):
     }
 
     def _report_ewr(self, info, pads):
-        import adjprog
         w = 27
         serial = info.get("serial") or self.p.serial or "—"
         lines = ["", f"══ Отчёт: {self.p.title()}   SN {serial} ══"]
@@ -513,67 +406,21 @@ class Session(ttk.Frame):
         fatal = next((f for f in reversed(info.get("fatal_errors") or []) if (f.get("code") or 0)), None)
         if fatal:
             code = int(fatal["code"])
-            table = {}
-            try:
-                exe, _ = adjprog.find_exe(self.p.model)
-                if exe:
-                    table = errors.load_table(Path(exe).parent)
-            except Exception:
-                pass
-            decoded = errors.describe_fatal(f"{code:02X}H", table) if table else [f"код 0x{code:02X}"]
-            lines.append(f"  {'Последняя фатальная ошибка':<{w}} {decoded[0]}")
-            if len(decoded) > 1:
-                lines.append(f"  {'':<{w}} возможные причины:")
-                lines.extend(f"  {'':<{w}}  – {d.strip().lstrip('•').strip()}" for d in decoded[1:])
+            lines.append(f"  Последняя фатальная ошибка: 0x{code:02X}")
         lines.append("")
         self.block(lines)
         self.set_state("Отчёт готов", "ok")
 
     def do_report(self):
-        import adjprog
-        import ewr
         self.set_state("Готовлю отчёт…")
-        if self.p.brand == "Epson" and ewr.available():
-            try:
-                info = ewr.info(self.p.path, log=self.detail)
-                pads = ewr.read_pads(self.p.path, log=self.detail)
-            except ewr.EwrError as e:
-                if not ewr.can_fallback(e):
-                    raise
-                self.detail(f"EWR: {e} — отчёт через AdjProg")
-            else:
-                self._report_ewr(info, pads)
-                return
-        pads = self._pads()
-        info = self.adj(adjprog.read_info, self.p.model, self.detail, port=self.p.port)
-        w = 27
-        lines = ["", f"══ Отчёт: {self.p.title()}   SN {self.p.serial or '—'} ══"]
-        for name, (points, pct) in zip(PAD_NAMES, pads):
-            lines.append(f"  {name:<{w}} {pct + ' %' if pct else '—'}  ({points} точек)")
-        fatal = None
-        for key, value in info:
-            if key == "Printer fatal error code":
-                fatal = value
-            else:
-                lines.append(f"  {INFO_NAMES.get(key, key):<{w}} {value}")
-        if fatal is not None:
-            exe, _ = adjprog.find_exe(self.p.model)
-            decoded = errors.describe_fatal(fatal, errors.load_table(Path(exe).parent) if exe else {})
-            lines.append(f"  {'Последняя фатальная ошибка':<{w}} {decoded[0]}")
-            if len(decoded) > 1:
-                lines.append(f"  {'':<{w}} возможные причины:")
-                lines.extend(f"  {'':<{w}}  – {d.strip().lstrip('•').strip()}" for d in decoded[1:])
-        lines.append("")
-        self.block(lines)
-        self.set_state("Отчёт готов", "ok")
+        info = ewr.info(self.p.path, log=self.detail)
+        self._report_ewr(info, self._pads())
 
     def do_status(self, quiet=False):
         """Ask the printer what it is doing (button «Статус»; quietly once on connect)."""
-        import adjprog
-        import ewr
-        if adjprog.adjprog_running() or ewr.busy():
+        if ewr.busy():
             if not quiet:
-                self.say("Статус: принтер сейчас занят (EWR или Adjustment program) — спросите чуть позже")
+                self.say("Статус: принтер сейчас занят (EWR) — спросите чуть позже")
             return
         if not quiet:
             self.set_state("Спрашиваю статус…")
@@ -609,6 +456,19 @@ class Session(ttk.Frame):
                 self.say("Статус: принтер не ответил (занят печатью / прочисткой или не поддерживает запрос)")
                 self.set_state("Статус не читается — принтер, вероятно, занят", "warn")
 
+    def do_inkjet(self):
+        import inkjet_page
+        self.set_state("Отправляю цветной тест…")
+        name = inkjet_page.print_page(self.p)
+        self.say(f"Цветная страница A4 отправлена в очередь {name}")
+        self.set_state("Задание отправлено", "ok")
+
+    def do_laser(self):
+        self.set_state("Отправляю тестовый лист…")
+        route = self.p.test_page()
+        self.say(f"Тестовая страница A4 отправлена ({route})")
+        self.set_state("Задание отправлено", "ok")
+
     def do_nozzle(self):
         self.set_state("Печатаю тест дюз…")
         self.p.nozzle_check()
@@ -627,7 +487,7 @@ class Session(ttk.Frame):
     def _clean_done(self, level, name):
         self.cleanings += 1
         if level != self.p.flush_level:  # suggest the next stronger cleaning for the next round
-            self.q.put(("level", min(level + 1, len(self.level["values"]) - 1)))
+            self.q.put(("level", min(level + 1, (self.p.flush_level or len(self.p.clean_levels)) - 1)))
         self.say(f"{name}: готово")
         self.set_state(f"{name}: готово — напечатайте тест дюз", "ok")
 
@@ -635,9 +495,7 @@ class Session(ttk.Frame):
         name = self.p.clean_levels[level]
         self.say(f"Запускаю: {name}")
         self.set_state(f"{name}…")
-        import adjprog
-        import ewr
-        if self.p.brand == "Epson" and ewr.available():
+        if self.p.brand == "Epson":
             try:
                 info = ewr.clean(self.p.path, level, log=self.detail)
                 self.detail(f"EWR: {name}: {info.get('phase')}, {info.get('seconds')} с, "
@@ -650,60 +508,32 @@ class Session(ttk.Frame):
                 self.say(f"{name}: команда отправлена, принтер ещё работает")
                 self.set_state(f"Идёт: {name.lower()}…", "busy")
                 return
-            except ewr.EwrError as e:
-                if not ewr.can_fallback(e):
-                    raise
-                self.detail(f"EWR: {e} — делаю через AdjProg")
-        wait = CONFIG.get("cleaning_wait_seconds", {}).get(self.p.brand, 90)
-        try:
-            res = self.adj(self.p.clean, level, self.detail)
-            self.detail(str(res))
-            if level > 0 and self.p.brand == "Epson":
-                wait = 10  # AdjProg already waited for the cleaning to finish
-        except adjprog.ProbablyRunning as e:
-            self.say(f"Статус принтера не читается — {name.lower()}, вероятно, идёт")
-            wait = e.minutes * 60 + 15
-        self.cleanings += 1
+        self.p.clean(level, self.detail)
         self.set_state(f"Идёт: {name.lower()}…")
-        time.sleep(wait)
+        time.sleep(CONFIG.get("cleaning_wait_seconds", {}).get(self.p.brand, 90))
         self._clean_done(level, name)
 
     def do_reset(self):
-        import adjprog
-        import ewr
         self.set_state("Сбрасываю памперс…")
-        if self.p.brand == "Epson" and ewr.available():
-            try:
-                before, after, info = ewr.reset_pampers(self.p.path, log=self.detail)
-                parts = []
-                if before:
-                    parts.append(f"было: {self._pad_text(before)}")
-                if after:
-                    parts.append(f"стало: {self._pad_text(after)}")
-                detail = f" ({'; '.join(parts)})" if parts else ""
-                w = info.get("writes") or {}
-                self.say(f"Памперс сброшен через EWR{detail} — запись {w.get('verified')}/{w.get('total')} "
-                         "подтверждена контрольным чтением. Выключите и включите принтер.")
-                self.set_state("✔ Памперс сброшен — выключите и включите принтер", "ok")
-                return
-            except ewr.EwrError as e:
-                if not ewr.can_fallback(e):
-                    raise  # blocked / write failed / no answer: show the error, never retry via AdjProg
-                self.detail(f"EWR: {e} — сбрасываю через AdjProg")
-        before, after = self.adj(adjprog.reset_pampers, self.p.model, self.detail, port=self.p.port)
-        self.say(f"Памперс сброшен (было: {self._pad_text(before)}; стало: {self._pad_text(after)}). "
-                 "Выключите и включите принтер.")
-        self.set_state("✔ Памперс сброшен — выключите и включите принтер", "ok")
+        before, after, info = ewr.reset_pampers(self.p.path, log=self.detail)
+        writes = info.get("writes") or {}
+        check = info.get("verification") or {}
+        if (not writes.get("total") or writes.get("verified") != writes["total"]
+                or check.get("mismatches") or check.get("unread")):
+            raise RuntimeError("EWR не подтвердил все записи. Проверьте счётчики перед повторным сбросом.")
+        self.say("Сброс через EWR подтверждён контрольным чтением.")
+        if before:
+            self.say("Было: " + self._pad_text(before))
+        if after:
+            self.say("Стало: " + self._pad_text(after))
+        self.set_state("Памперс сброшен — выключите и включите принтер", "ok")
 
 
 class App:
     """One main window: printer picker + «Обновить список принтеров» on top, the selected printer's panel below."""
 
     def __init__(self):
-        try:  # own taskbar identity: Windows shows our logo instead of python.exe's when run from source
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PrinterAuto")
-        except Exception:
-            pass
+        configure_taskbar()
         self.root = tk.Tk()
         apply_theme(self.root)
         self.root.title("PrinterAuto")
@@ -718,20 +548,21 @@ class App:
         self.pick.bind("<<ComboboxSelected>>",
                        lambda e: self.pick.current() >= 0 and self.show(self.order[self.pick.current()]))
         ttk.Button(bar, text="Обновить список принтеров", command=self.refresh).pack(side="left", padx=6)
-        ttk.Button(bar, text="Совместимость AdjProg", command=self.show_compat).pack(side="left", padx=6)
         self.status = ttk.Label(bar, text="", foreground="#888")
         self.status.pack(side="left", padx=6)
 
         self.content = ttk.Frame(self.root)
         self.content.pack(fill="both", expand=True)
         self.empty = ttk.Label(self.content, font=("Segoe UI", 12), foreground="#666", justify="center",
-                               text="Принтер не найден.\n\nПодключите струйный принтер по USB и включите его —\n"
+                               text="Принтер не найден.\n\nПодключите принтер по USB и включите его —\n"
                                     "он появится сам, или нажмите «Обновить список принтеров».")
         self.empty.pack(expand=True)
         self.order = []  # interface paths in the picker
         self.current = None
 
+        self.scan_failed = False
         self.seen = {}
+        self.refresh_requested = threading.Event()
         self.new = queue.Queue()
         threading.Thread(target=self.watch, daemon=True).start()
         threading.Thread(target=self.ewr_updates, daemon=True).start()
@@ -740,7 +571,6 @@ class App:
     def ewr_updates(self):
         """In the background: once a day pick up a fresh EWR printer database (database.json) from the EWR
         repository — the same file EWR's own updater downloads. Errors never touch the working copy."""
-        import ewr
         delay = 5
         while True:
             time.sleep(delay)
@@ -757,7 +587,7 @@ class App:
                 continue
             if state == "updated":
                 file_log("EWR: " + text)
-                self.new.put(("note", text))
+                self.new.put(("status", text))
             elif state == "failed":
                 file_log("EWR: " + text)
 
@@ -815,116 +645,47 @@ class App:
         self._sync_picker()
 
     def refresh(self):
-        """«Обновить список принтеров»: re-read the USB printers now."""
-        def work():
-            try:
-                found = {p["path"]: p for p in usbio.list_printers()}
-            except Exception as e:
-                file_log(f"refresh error: {e}")
-                return
-            for path in [p for p in self.order if p not in found and p not in RENUMBERING]:
-                self.new.put(("gone", path))
-            for info in found.values():
-                self.new.put(("add", info))
-            self.new.put(("count", len(found)))
         self.status.configure(text="ищу…")
-        threading.Thread(target=work, daemon=True).start()
-
-    def show_compat(self):
-        """Learned AdjProg compatibility list: view, export to another PC, import from one."""
-        import adjprog
-        win = tk.Toplevel(self.root)
-        win.title("Совместимость Adjustment Program")
-        win.geometry("720x420")
-        set_icon(win)
-        tv = ttk.Treeview(win, columns=("uses", "last"), height=12)
-        tv.heading("#0", text="Принтер  →  AdjProg")
-        tv.column("#0", width=360)
-        tv.heading("uses", text="Использований")
-        tv.column("uses", width=110, anchor="center")
-        tv.heading("last", text="Последний раз")
-        tv.column("last", width=160)
-        tv.pack(fill="both", expand=True, padx=10, pady=(10, 4))
-        ttk.Label(win, foreground="#666",
-                  text="Список пополняется сам, когда AdjProg одной модели успешно обслуживает другую."
-                  ).pack(anchor="w", padx=10)
-
-        rows = {}
-
-        def render():
-            tv.delete(*tv.get_children())
-            rows.clear()
-            for e in adjprog.compat_entries():
-                iid = tv.insert("", "end", text=f"{e['printer']}  →  {e['adjprog']}",
-                                values=(e["uses"], e["last"][:16].replace("T", " ")))
-                rows[iid] = (e["printer"], e["adjprog"])
-
-        def remove():
-            sel = tv.selection()
-            if not sel:
-                return
-            printer, prog = rows[sel[0]]
-            if messagebox.askyesno("PrinterAuto", f"Удалить совместимость {printer} → {prog}?", parent=win):
-                adjprog.remove_compat(printer, prog)
-                render()
-
-        render()
-        row = ttk.Frame(win)
-        row.pack(fill="x", padx=10, pady=10)
-
-        def export():
-            path = filedialog.asksaveasfilename(parent=win, title="Экспорт списка совместимости",
-                                               defaultextension=".json", initialfile="adjprog_compat.json",
-                                               filetypes=[("JSON", "*.json")])
-            if path:
-                Path(path).write_text(json.dumps(adjprog.compat_export(), ensure_ascii=False, indent=1),
-                                      encoding="utf-8")
-                self.status.configure(text=f"список совместимости сохранён: {path}")
-
-        def import_():
-            path = filedialog.askopenfilename(parent=win, title="Импорт списка совместимости",
-                                             filetypes=[("JSON", "*.json"), ("Все файлы", "*.*")])
-            if not path:
-                return
-            try:
-                n = adjprog.compat_import(path)
-            except Exception as e:
-                messagebox.showerror("PrinterAuto", f"Не удалось импортировать: {e}", parent=win)
-                return
-            render()
-            messagebox.showinfo("PrinterAuto", f"Объединено записей: {n}", parent=win)
-
-        ttk.Button(row, text="Обновить", command=render).pack(side="left")
-        ttk.Button(row, text="Удалить", command=remove).pack(side="left", padx=(6, 0))
-        ttk.Button(row, text="Импорт…", command=import_).pack(side="right")
-        ttk.Button(row, text="Экспорт…", command=export).pack(side="right", padx=(0, 6))
+        self.refresh_requested.set()
 
     def watch(self):
-        import adjprog
-        adjprog.kill_orphans()
-        cleanup_at = time.time() + 20  # tidy up once shortly after start
+        cleanup_at = time.monotonic() + 20
         while True:
-            # never touch USB printers while an Adjustment Program talks to one
-            if adjprog.adjprog_running():
-                time.sleep(3)
-                continue
+            manual = self.refresh_requested.is_set()
+            if manual:
+                self.refresh_requested.clear()
             try:
-                now = {p["path"]: p for p in usbio.list_printers()}
+                if ewr.busy():
+                    if manual:
+                        self.new.put(("status", "обновление после завершения EWR"))
+                        self.refresh_requested.set()
+                    time.sleep(3)
+                    continue
+                if self.scan(manual):
+                    cleanup_at = time.monotonic() + 15
+                if cleanup_at and time.monotonic() >= cleanup_at:
+                    cleanup_at = 0
+                    self.cleanup()
             except Exception as e:
+                self.scan_failed = True
                 file_log(f"watch error: {e}")
-                now = {}
-            for path, info in now.items():
-                if path not in self.seen and path not in RENUMBERING:
-                    self.new.put(("add", info))
-            for path in self.seen:
-                if path not in now and path not in RENUMBERING:
-                    self.new.put(("gone", path))
-                    cleanup_at = time.time() + 15  # a printer was unplugged
-            self.seen = now
-            if cleanup_at and time.time() >= cleanup_at and not RENUMBERING:
-                cleanup_at = 0
-                self.cleanup()
-            time.sleep(3)
+                self.new.put(("status", "ошибка опроса USB, повторяю…"))
+            self.refresh_requested.wait(3)
+
+    def scan(self, manual=False):
+        now = {p["path"]: p for p in usbio.list_printers(self.seen)}
+        for path, info in now.items():
+            if manual or path not in self.seen:
+                self.new.put(("add", info))
+        gone = self.seen.keys() - now.keys()
+        for path in gone:
+            self.new.put(("gone", path))
+        changed = self.seen.keys() != now.keys()
+        self.seen = now
+        if manual or changed or self.scan_failed:
+            self.new.put(("count", len(now)))
+        self.scan_failed = False
+        return bool(gone)
 
     def cleanup(self):
         try:
@@ -942,38 +703,30 @@ class App:
                 self.add(arg)
             elif kind == "gone":
                 self.gone(arg)
+            elif kind == "status":
+                self.status.configure(text=arg)
             elif kind == "count":
                 self.status.configure(text="" if arg else "ничего не найдено")
-            elif kind == "note":
-                self.status.configure(text=arg)
         self.root.after(500, self.check_new)
 
 
 def selftest():
     """--selftest: check that everything the program needs loads on this PC; result in selftest.log."""
     lines = [f"PrinterAuto selftest {time.strftime('%Y-%m-%d %H:%M:%S')}  folder: {HERE}"]
-    for name in ("adjprog", "errors", "sv_ttk", "win32ui", "pywinauto"):
+    for name in ("ewr", "errors", "sv_ttk", "win32ui", "inkjet_page", "laser_page"):
         try:
             __import__(name)
             lines.append(f"ok    import {name}")
         except Exception as e:
             lines.append(f"FAIL  import {name}: {e}")
     try:
-        import adjprog
-        idx = adjprog.build_index()
-        models = sorted({m for rec in idx.values() for m in rec["models"]})
-        lines.append(f"ok    AdjProg: {len(idx)} программ, модели: {', '.join(models)}")
-    except Exception as e:
-        lines.append(f"FAIL  AdjProg index: {e}")
-    try:
-        import ewr
         if ewr.available():
             db = ewr.database_path() or ewr.DATABASE
             meta = ewr.local_database_info(db) or {}
             lines.append(f"ok    EWR: {ewr.EXE} + database.json ({db}, {db.stat().st_size // 1024} КБ, "
                          f"моделей {meta.get('models', '?')}, схема {meta.get('schema', '?')})")
         else:
-            lines.append(f"WARN  EWR: нет ewr\\ewr.exe или database.json в {ewr.EWR_DIR}")
+            lines.append(f"FAIL  EWR: нет ewr\\ewr.exe или database.json в {ewr.EWR_DIR}")
     except Exception as e:
         lines.append(f"FAIL  EWR: {e}")
     try:
@@ -981,12 +734,12 @@ def selftest():
     except Exception as e:
         lines.append(f"FAIL  USB: {e}")
     (HERE / "selftest.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return int(any(line.startswith("FAIL") for line in lines))
 
 
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
-        selftest()
-        sys.exit(0)
+        sys.exit(selftest())
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     mutex = k32.CreateMutexW(None, False, "Global\\PrinterAutoSingleton")
     if ctypes.get_last_error() == 183:  # already running (e.g. desktop shortcut) -> bring it up

@@ -78,12 +78,8 @@ class Epson(Printer):
         self._send(_rc("VI", 0, 0) + _rc("NC", 0, 0x10) + _rc("NC", 0, 0))
 
     def clean(self, level=0, status=print):
-        if level == 0:
-            self._send(_rc("CH", 0, 0))
-            return "Команда прочистки отправлена"
-        # stronger levels exist only in the Adjustment program
-        import adjprog
-        return adjprog.ink_charge_cleaning(self.model, level, status, port=self.port)
+        import ewr
+        return ewr.clean(self.path, level, log=status)
 
     def st2(self):
         """Live status {'state': .., 'error': ..} from the '@BDC ST2' block, or None.
@@ -241,7 +237,45 @@ class HP(Printer):
         return problems
 
 
+class Laser(Printer):
+    brand = "Лазерный"
+
+    def __init__(self, info):
+        super().__init__(info)
+        import laser_page
+        self.protocol = laser_page.protocol(info)
+
+    def test_page(self):
+        import drivers
+        import laser_page
+        if self.protocol:
+            usbio.write_raw(self.path, laser_page.payload(self.protocol, self.title()), timeout=45)
+            return "USB · " + self.protocol
+        port = drivers.port_of(self.path)
+        if not port or port != self.port:
+            raise RuntimeError("Проверьте подключение принтера и обновите список")
+        queues = [name for name, driver in drivers.queues_on(port)
+                  if driver.lower() not in drivers.CLASS_DRIVERS]
+        if len(queues) != 1:
+            raise RuntimeError(f"Для этой модели нужна одна очередь с драйвером на {port}")
+        laser_page.render(queues[0], laser_page.chart(self.title()).convert("RGB"))
+        return queues[0]
+
+
+def is_laser(info):
+    model = info.get("MDL", "").upper()
+    brand = info.get("MFG", "").upper()
+    return ("PANTUM" in brand or "KYOCERA" in brand or
+            bool(re.search(r"\b(?:LASERJET|LASER\b|I-SENSYS|IMAGECLASS|ACULASER|PHASER|WORKCENTRE|VERSALINK|"
+                           r"(?:SCX|ML|CLP|CLX|SL-M|SL-C|HL|MFC-L|DCP-L|DCP-B|MFC-B|ECOSYS|LBP|MF|SP)[ -]?\d)", model))
+            or ("SAMSUNG" in brand and "SPL" in info.get("CMD","").upper())
+            or ("BROTHER" in brand and bool(re.search(r"\b(?:DCP|MFC)-\d{4}(?:D|N|W|$)",model))))
+
+
 def make(info):
+    if is_laser(info):
+        return Laser(info)
+
     mfg = (info.get("MFG") or "").upper()
     vid = info.get("vid")
     if "EPSON" in mfg or vid == "04B8":
