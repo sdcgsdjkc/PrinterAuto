@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 & .\venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --uac-admin --name PrinterAuto `
-    --icon printerauto.ico --add-data "samsung_a4.spl;." --collect-data sv_ttk --hidden-import win32ui printer_auto.py
+    --icon printerauto.ico --add-data "samsung_a4.spl;." --add-data "assets/bee-eater.png;assets" --collect-data sv_ttk --hidden-import win32ui printer_auto.py
 if ($LASTEXITCODE) { throw "PyInstaller failed" }
 $out = Join-Path $PSScriptRoot 'dist\PrinterAuto'
 foreach ($f in 'config.json', 'printerauto.ico', 'install.ps1') {

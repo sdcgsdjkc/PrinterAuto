@@ -133,9 +133,20 @@ class InkjetTests(unittest.TestCase):
         self.assertEqual(inkjet_page.print_page(self.printer), "Epson")
         name, page = render.call_args.args
         self.assertEqual(name, "Epson")
-        self.assertEqual(page.size, (2100,2970))
-        self.assertEqual([page.getpixel((1900,520+i*190)) for i in range(4)],
+        self.assertEqual(page.size, (2480,3508))
+        self.assertEqual([page.getpixel((2200,1700+i*115)) for i in range(4)],
                          [(0,255,255),(255,0,255),(255,255,0),(0,0,0)])
+
+    def test_sample_header(self):
+        from datetime import date
+        from PIL import ImageChops
+        import inkjet_page
+        first = inkjet_page.chart("Epson L3250", date(2026, 1, 1))
+        second = inkjet_page.chart("Canon G3010", date(2026, 1, 2))
+        diff = ImageChops.difference(first, second)
+        self.assertTrue(diff.crop((320, 450, 1580, 550)).getbbox())
+        self.assertTrue(diff.crop((1750, 450, 2327, 550)).getbbox())
+        self.assertIsNone(diff.crop((0, 550, 2480, 3508)).getbbox())
 
     @patch("laser_page.render")
     @patch.object(drivers, "queues_on", return_value=[("A","Epson"),("B","Canon")])

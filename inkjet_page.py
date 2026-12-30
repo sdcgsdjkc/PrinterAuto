@@ -1,74 +1,81 @@
-"""RGB reference page for Windows inkjet drivers. Colour separation is driver-specific."""
+"""Client-facing A4 print sample, 300 dpi."""
 import colorsys
 from datetime import date
+from pathlib import Path
+
 from PIL import Image, ImageDraw, ImageFont
 
 
 def chart(model="", printed=None):
-    page = Image.new("RGB", (2100, 2970), "white")
-    draw = ImageDraw.Draw(page)
-    black = "#151515"
-    inks = ["#00ffff", "#ff00ff", "#ffff00", "#000000"]
-
-    def text(x, y, value, size=32, bold=False, color=black):
-        font = ImageFont.truetype("arialbd.ttf" if bold else "arial.ttf", size)
-        draw.text((x, y), value, font=font, fill=color, anchor="lt")
-
-    def heading(y, title):
-        text(120, y, title, 44, True)
-        draw.line((120, y+70, 1980, y+70), black, 2)
-
-    text(120, 105, "Образец печати", 82, True)
+    im=Image.new('RGB',(2480,3508),'white')
+    d=ImageDraw.Draw(im)
+    ink='#111e29'; muted='#445564'; teal='#00736e'
+    def t(x,y,s,n=38,b=False,c=ink,a='lt'):
+        d.text((x,y),s,font=ImageFont.truetype('segoeuib.ttf' if b else 'segoeui.ttf',n),anchor=a,fill=c)
+    def line(y):
+        d.line((154,y,2326,y),fill='#b0bcc1',width=3)
+    def title(x,y,i,s):
+        t(x,y+9,i,39,True,teal)
+        t(x+93,y,s,54,True)
+    for i,col in enumerate(['#00bbdf','#ec277b','#ffce00',ink]):
+        x=155+i*39
+        d.rounded_rectangle((x,144,x+30,203),14,col)
+    t(338,141,'PrinterAuto',58,True)
+    t(2326,159,'СТРУЙНАЯ ПЕЧАТЬ     /     A4',34,True,teal,'rt')
+    line(254)
+    t(148,303,'Образец печати',114,True)
+    t(156,475,'Модель',36,False,muted)
     model = " ".join(model.split()) or "Струйный принтер"
-    if len(model) > 58:
-        model = model[:57] + "…"
-    text(122, 226, model, 34, True)
-    text(1580, 226, (printed or date.today()).strftime("%d.%m.%Y"), 34)
-    for i, ink in enumerate(inks):
-        draw.rectangle((1580+i*102, 104, 1673+i*102, 190), ink)
-
-    heading(335, "01    Оттенки и заливка")
-    for i, (name, ink) in enumerate(zip("CMYK", inks)):
-        y = 495 + i*190
-        text(123, y+48, name, 48, True)
+    size = 42
+    while size > 30 and d.textlength(model, font=ImageFont.truetype("segoeuib.ttf", size)) > 1240:
+        size -= 2
+    font = ImageFont.truetype("segoeuib.ttf", size)
+    if d.textlength(model, font=font) > 1240:
+        while d.textlength(model + "…", font=font) > 1240:
+            model = model[:-1]
+        model += "…"
+    t(330,470,model,size,True)
+    t(1640,475,'Дата',36,False,muted)
+    t(2326,470,(printed or date.today()).strftime("%d.%m.%Y"),42,True,ink,"rt")
+    with Image.open(Path(__file__).parent / "assets" / "bee-eater.png") as photo:
+        im.paste(photo, (154,574))
+    t(154,1337,'Золотистая щурка',38,True)
+    t(2326,1339,'На светлом фоне легче заметить полосы и пропуски цвета.',35,False,muted,'rt')
+    line(1428)
+    title(154,1486,'01','Оттенки и плотность')
+    t(2326,1503,'Сравните соседние оттенки в каждом ряду.',35,False,muted,'rt')
+    for i,(name,clr) in enumerate(zip(['Голубой','Пурпурный','Жёлтый','Чёрный'],[(0,255,255),(255,0,255),(255,255,0),(0,0,0)])):
+        y=1658+i*115
+        t(155,y+26,name,37,True)
         for j in range(10):
-            x = 218+j*177
-            if not i:
-                text(x+36, 436, f"{10*(j+1)}%", 27)
-            rgb = tuple(round(255*(1-(j+1)/10)) if c == "0" else 255 for c in ink[1::2])
-            draw.rectangle((x, y, x+167, y+84), rgb)
-        draw.rectangle((218, y+95, 1978, y+150), ink)
-
-    heading(1300, "02    Плавность переходов")
-    for x in range(1860):
-        t = x/1859
-        rgb = tuple(round(v*255) for v in colorsys.hsv_to_rgb(t, 1, 1))
-        draw.line((120+x, 1410, 120+x, 1540), rgb)
-        draw.line((120+x, 1555, 120+x, 1655), (round(t*255),)*3)
-
-    heading(1740, "03    Линии и детали")
-    for i, ink in enumerate(inks):
-        x = 120 + i*470
-        for n in range(55):
-            draw.line((x+8*n, 1850, x+8*n, 1970), ink, 1+n//14)
-        for n in range(16):
-            draw.line((x, 1985+8*n, x+432, 1985+8*n), ink, 1+n//4)
-        for n in range(4):
-            cx = x+54+n*108
-            for r, color in zip((42, 32, 22, 12), inks):
-                draw.ellipse((cx-r, 2180-r, cx+r, 2180+r), outline=color, width=4)
-            draw.line((cx-48, 2180, cx+48, 2180), "black", 2)
-            draw.line((cx, 2132, cx, 2228), "black", 2)
-
-    heading(2310, "04    Чёткость текста")
-    for i, size in enumerate((21, 30, 44)):
-        text(122, 2420+i*59, "АБВГД абвгд    ABCDE abcde    0123456789    /    PrinterAuto", size)
-    draw.rectangle((120, 2620, 1979, 2720), "black")
-    text(155, 2652, "Белый текст на чёрном фоне    /    0123456789", 36, True, "white")
-    draw.line((120, 2780, 1980, 2780), "#cccccc", 2)
-    text(120, 2815, "PrinterAuto", 31, True)
-    text(1530, 2815, "Струйная печать   /   A4", 30)
-    return page
+            x=450+188*j
+            if i==0:t(x+90,1596,str(10*(j+1))+' %',31,False,muted,'mt')
+            d.rectangle((x,y,x+182,y+103),tuple(round(255-(255-v)*(j+1)/10) for v in clr))
+    title(154,2194,'02','Плавность переходов')
+    t(2326,2210,'Проверьте, нет ли полос и резких границ.',35,False,muted,'rt')
+    for x in range(2172):
+        u=x/2171
+        d.line((154+x,2300,154+x,2423),tuple(round(v*255) for v in colorsys.hsv_to_rgb(u,1,1)))
+        d.line((154+x,2438,154+x,2522),(round(u*255),)*3)
+    line(2608)
+    title(154,2672,'03','Тонкие линии')
+    title(1280,2672,'04','Чёткость текста')
+    for i in range(3):
+        x=154+i*335
+        for k in range(0,300,4*(i+1)):
+            d.line((x+k,2796,x+k,2915),'black',i+1)
+        for k in range(0,119,4*(i+1)):
+            d.line((x,2930+k,x+298,2930+k),'black',i+1)
+        t(x+150,3090,['1 пиксель','2 пикселя','3 пикселя'][i],32,False,muted,'mt')
+    for i,n in enumerate([6,8,10,12]):
+        t(1280,2792+i*78,str(n)+' пт',31,True,teal)
+        d.text((1420,2792+i*78),'Аа Бб Вв   •   Abc   0123456789',font=ImageFont.truetype('arial.ttf',round(n*300/72)),anchor='lt',fill='black')
+    d.rectangle((1280,3100,2326,3190),'black')
+    t(1330,3124,'Белый текст на чёрном фоне   0123456789',38,False,'white')
+    line(3260)
+    t(154,3301,'PrinterAuto',37,True)
+    t(2326,3301,'Цветопередача зависит от бумаги, чернил и настроек печати.',34,False,muted,'rt')
+    return im
 
 
 def print_page(printer):
